@@ -1,10 +1,11 @@
 package handler
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -48,7 +49,7 @@ func requireAuth(next func(w http.ResponseWriter, r *http.Request, user *model.U
 			return
 		}
 		token := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
-		username, err := auth.VerifyAccessToken(token)
+		username, tokenPV, err := auth.VerifyAccessTokenWithClaims(token)
 		if err != nil {
 			writeError(w, http.StatusUnauthorized, err.Error())
 			return
@@ -58,19 +59,16 @@ func requireAuth(next func(w http.ResponseWriter, r *http.Request, user *model.U
 			writeError(w, http.StatusUnauthorized, "用户不存在")
 			return
 		}
+		expectedPV := auth.PasswordVersion(user.PasswordHash)
+		if tokenPV != "" && subtle.ConstantTimeCompare([]byte(tokenPV), []byte(expectedPV)) != 1 {
+			writeError(w, http.StatusUnauthorized, "密码已变更，登录凭证已失效，请重新登录")
+			return
+		}
 		next(w, r, user)
 	})
 }
 
 func enrichRule(r *model.ForwardRule) *model.ForwardRule {
-	if r.SnatIP == nil || *r.SnatIP == "" {
-		resIP := ""
-		if r.ResolvedIP != nil {
-			resIP = *r.ResolvedIP
-		}
-		snat := iptables.GetLocalSnatIP(resIP)
-		r.SnatIP = &snat
-	}
 	r.TotalBytes = r.UpBytes + r.DownBytes
 	if r.Enabled {
 		uSp, dSp := iptables.Mgr.GetRuleSpeed(r.ID)
@@ -81,6 +79,43 @@ func enrichRule(r *model.ForwardRule) *model.ForwardRule {
 		r.DownSpeed = 0
 	}
 	return r
+}
+
+func validateRuleMutation(req *model.RuleMutationRequest) (name, proto, targetHost string, snatIP *string, err error) {
+	name = strings.TrimSpace(req.Name)
+	if name == "" {
+		return "", "", "", nil, fmt.Errorf("规则名称不能为空")
+	}
+	if len([]rune(name)) > 128 {
+		return "", "", "", nil, fmt.Errorf("规则名称长度不能超过 128 个字符")
+	}
+	proto = strings.ToLower(strings.TrimSpace(req.Protocol))
+	if proto != "tcp" && proto != "udp" && proto != "tcp+udp" {
+		return "", "", "", nil, fmt.Errorf("协议仅支持 tcp, udp 或 tcp+udp")
+	}
+	if req.ListenPort < 1 || req.ListenPort > 65535 {
+		return "", "", "", nil, fmt.Errorf("本机监听端口必须在 1 ~ 65535 之间")
+	}
+	if req.TargetPort < 1 || req.TargetPort > 65535 {
+		return "", "", "", nil, fmt.Errorf("目标端口必须在 1 ~ 65535 之间")
+	}
+	targetHost = strings.TrimSpace(req.TargetHost)
+	if targetHost == "" {
+		return "", "", "", nil, fmt.Errorf("目标域名或 IPv4 地址不能为空")
+	}
+	if len(targetHost) > 255 {
+		return "", "", "", nil, fmt.Errorf("目标地址长度不能超过 255 个字符")
+	}
+	if req.SnatIP != nil {
+		trimmedSnat := strings.TrimSpace(*req.SnatIP)
+		if trimmedSnat != "" {
+			if !iptables.IsIPv4Address(trimmedSnat) {
+				return "", "", "", nil, fmt.Errorf("回程 SNAT 本机网卡 IP 格式不合法")
+			}
+			snatIP = &trimmedSnat
+		}
+	}
+	return name, proto, targetHost, snatIP, nil
 }
 
 func checkPortConflict(listenPort int, protocol string, excludeID int) error {
@@ -137,9 +172,14 @@ func NewRouter(frontendDir string) http.Handler {
 			return
 		}
 
+		snap := config.Snapshot()
+		maxAttempts := snap.Auth.MaxFailedAttempts
+		lockMinutes := snap.Auth.LockoutMinutes
+
 		user, err := database.DB.GetUserByUsername(username)
 		if err != nil {
-			writeError(w, http.StatusUnauthorized, "用户名或密码错误")
+			// 统一错误文案，避免暴露账号是否存在（防止账号枚举）
+			writeError(w, http.StatusUnauthorized, fmt.Sprintf("用户名或密码错误（连续失败 %d 次将锁定 %d 分钟）", maxAttempts, lockMinutes))
 			return
 		}
 
@@ -150,46 +190,47 @@ func NewRouter(frontendDir string) http.Handler {
 			return
 		}
 
-		maxAttempts := config.Global.Auth.MaxFailedAttempts
-		lockMinutes := config.Global.Auth.LockoutMinutes
 		if !auth.VerifyPassword(plainPassword, user.PasswordHash) {
-			user.FailedAttempts++
-			if user.FailedAttempts >= maxAttempts {
-				lockUntil := now.Add(time.Duration(lockMinutes) * time.Minute)
-				user.LockedUntil = &lockUntil
-				user.FailedAttempts = 0
-				_ = database.DB.UpdateUser(user)
+			locked, recErr := database.DB.RecordLoginFailure(user.ID, maxAttempts, lockMinutes)
+			if recErr != nil {
+				log.Printf("记录登录失败次数失败: %v", recErr)
+			}
+			if locked {
 				writeError(w, http.StatusLocked, fmt.Sprintf("连续登录失败达 %d 次，已触发等保三级保护锁定 %d 分钟", maxAttempts, lockMinutes))
 				return
 			}
-			remain := maxAttempts - user.FailedAttempts
-			_ = database.DB.UpdateUser(user)
-			writeError(w, http.StatusUnauthorized, fmt.Sprintf("用户名或密码错误（还剩 %d 次尝试机会，连续失败 %d 次将锁定 %d 分钟）", remain, maxAttempts, lockMinutes))
+			writeError(w, http.StatusUnauthorized, fmt.Sprintf("用户名或密码错误（连续失败 %d 次将锁定 %d 分钟）", maxAttempts, lockMinutes))
 			return
 		}
 
 		user.FailedAttempts = 0
 		user.LockedUntil = nil
 		user.LastLoginAt = &now
-		_ = database.DB.UpdateUser(user)
+		if err := database.DB.UpdateUser(user); err != nil {
+			log.Printf("更新用户登录状态失败: %v", err)
+		}
 
-		token, _ := auth.CreateAccessToken(user.Username)
+		token, _ := auth.CreateAccessToken(user.Username, user.PasswordHash)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"access_token":            token,
 			"token_type":              "bearer",
 			"username":                user.Username,
-			"session_timeout_minutes": config.Global.Auth.SessionTimeoutMinutes,
+			"session_timeout_minutes": snap.Auth.SessionTimeoutMinutes,
 			"last_login_at":           user.LastLoginAt,
 			"password_changed_at":     user.PasswordChangedAt,
 		})
 	}))
 
-	// 3. 当前用户信息
+	// 3. 当前用户信息（不返回 password_hash）
 	mux.HandleFunc("/api/auth/me", requireAuth(func(w http.ResponseWriter, r *http.Request, user *model.User) {
-		writeJSON(w, http.StatusOK, user)
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+			return
+		}
+		writeJSON(w, http.StatusOK, user.ToProfile())
 	}))
 
-	// 4. 修改密码（等保三级强口令校验）
+	// 4. 修改密码（等保三级强口令校验，修改成功后自动签发新 Token 并使旧 Token 立即失效）
 	mux.HandleFunc("/api/auth/password", requireAuth(func(w http.ResponseWriter, r *http.Request, user *model.User) {
 		if r.Method != http.MethodPut {
 			writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
@@ -228,8 +269,15 @@ func NewRouter(frontendDir string) http.Handler {
 		}
 		user.PasswordHash = auth.HashPassword(newPwd, "")
 		user.PasswordChangedAt = time.Now()
-		_ = database.DB.UpdateUser(user)
-		writeJSON(w, http.StatusOK, map[string]string{"message": "密码修改成功（已满足等保三级口令策略）"})
+		if err := database.DB.UpdateUser(user); err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("保存新密码失败: %v", err))
+			return
+		}
+		newToken, _ := auth.CreateAccessToken(user.Username, user.PasswordHash)
+		writeJSON(w, http.StatusOK, map[string]string{
+			"message":      "密码修改成功（已满足等保三级口令策略，其他旧会话已自动失效）",
+			"access_token": newToken,
+		})
 	}))
 
 	// 5. 测试数据库连接状态接口（数据库配置在 config.yaml 中 DIY，前端不展示库名及连接信息）
@@ -239,6 +287,13 @@ func NewRouter(frontendDir string) http.Handler {
 			return
 		}
 		connected, latencyMs, msg := database.DB.TestConnection()
+		if connected {
+			if rules, err := database.DB.ListRules(); err == nil {
+				if _, err := iptables.Mgr.SyncAllRules(rules); err != nil {
+					log.Printf("切换数据库后同步转发规则失败: %v", err)
+				}
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"connected":  connected,
 			"latency_ms": latencyMs,
@@ -248,7 +303,15 @@ func NewRouter(frontendDir string) http.Handler {
 
 	// 6. 系统状态接口
 	mux.HandleFunc("/api/status", requireAuth(func(w http.ResponseWriter, r *http.Request, user *model.User) {
-		rules, _ := database.DB.ListRules()
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+			return
+		}
+		rules, err := database.DB.ListRules()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("读取规则列表失败: %v", err))
+			return
+		}
 		totalRules := len(rules)
 		enabledRules := 0
 		domainRules := 0
@@ -272,16 +335,8 @@ func NewRouter(frontendDir string) http.Handler {
 		}
 
 		iptStatus := iptables.Mgr.GetStatus(activeList)
-		if len(activeList) == 0 || iptables.Mgr.HostUpSpeed > 0 || iptables.Mgr.HostDownSpeed > 0 {
-			if totalUpSpeed == 0 && totalDownSpeed == 0 {
-				totalUpSpeed = iptables.Mgr.HostUpSpeed
-				totalDownSpeed = iptables.Mgr.HostDownSpeed
-			}
-			if totalUpBytes == 0 && totalDownBytes == 0 {
-				totalUpBytes = iptables.Mgr.HostUpBytes
-				totalDownBytes = iptables.Mgr.HostDownBytes
-			}
-		}
+		hostUpSpeed, hostDownSpeed, hostUpBytes, hostDownBytes := iptables.Mgr.GetHostTraffic()
+		dnsRunning, dnsInterval, dnsLastRun := dns.GlobalWatcher.Status()
 
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"total_rules":   totalRules,
@@ -294,11 +349,15 @@ func NewRouter(frontendDir string) http.Handler {
 				"total_bytes":      totalUpBytes + totalDownBytes,
 				"total_up_speed":   totalUpSpeed,
 				"total_down_speed": totalDownSpeed,
+				"host_up_speed":    hostUpSpeed,
+				"host_down_speed":  hostDownSpeed,
+				"host_up_bytes":    hostUpBytes,
+				"host_down_bytes":  hostDownBytes,
 			},
 			"dns_watcher": map[string]interface{}{
-				"is_running":       dns.GlobalWatcher.IsRunning,
-				"interval_seconds": dns.GlobalWatcher.IntervalSeconds,
-				"last_run_at":      dns.GlobalWatcher.LastRunAt,
+				"is_running":       dnsRunning,
+				"interval_seconds": dnsInterval,
+				"last_run_at":      dnsLastRun,
 			},
 			"iptables": iptStatus,
 		})
@@ -311,13 +370,13 @@ func NewRouter(frontendDir string) http.Handler {
 			return
 		}
 		var req model.DnsIntervalRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.IntervalSeconds < 5 {
-			writeError(w, http.StatusBadRequest, "检测间隔不能小于 5 秒")
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.IntervalSeconds < 5 || req.IntervalSeconds > 86400 {
+			writeError(w, http.StatusBadRequest, "检测间隔必须在 5 ~ 86400 秒之间")
 			return
 		}
 		dns.GlobalWatcher.SetInterval(req.IntervalSeconds)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"message":          fmt.Sprintf("域名检测周期已更新为 %d 秒", req.IntervalSeconds),
+			"message":          fmt.Sprintf("域名检测周期已更新为 %d 秒并立即生效", req.IntervalSeconds),
 			"interval_seconds": req.IntervalSeconds,
 		})
 	}))
@@ -332,7 +391,15 @@ func NewRouter(frontendDir string) http.Handler {
 	}))
 
 	mux.HandleFunc("/api/dns/logs", requireAuth(func(w http.ResponseWriter, r *http.Request, user *model.User) {
-		logs, _ := database.DB.ListDnsLogs(50)
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+			return
+		}
+		logs, err := database.DB.ListDnsLogs(50)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("查询域名变更日志失败: %v", err))
+			return
+		}
 		if logs == nil {
 			logs = []*model.DnsChangeLog{}
 		}
@@ -345,8 +412,16 @@ func NewRouter(frontendDir string) http.Handler {
 			writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 			return
 		}
-		rules, _ := database.DB.ListRules()
-		executed, _ := iptables.Mgr.SyncAllRules(rules)
+		rules, err := database.DB.ListRules()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("读取规则失败: %v", err))
+			return
+		}
+		executed, err := iptables.Mgr.SyncAllRules(rules)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("同步转发规则失败: %v", err))
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"message":                 fmt.Sprintf("成功同步规则到转发引擎 (共执行 %d 条指令)", len(executed)),
 			"executed_commands_count": len(executed),
@@ -355,7 +430,11 @@ func NewRouter(frontendDir string) http.Handler {
 
 	mux.HandleFunc("/api/rules", requireAuth(func(w http.ResponseWriter, r *http.Request, user *model.User) {
 		if r.Method == http.MethodGet {
-			rules, _ := database.DB.ListRules()
+			rules, err := database.DB.ListRules()
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("读取规则失败: %v", err))
+				return
+			}
 			out := make([]*model.ForwardRule, 0, len(rules))
 			for _, rule := range rules {
 				out = append(out, enrichRule(rule))
@@ -369,9 +448,9 @@ func NewRouter(frontendDir string) http.Handler {
 				writeError(w, http.StatusBadRequest, "参数错误")
 				return
 			}
-			proto := strings.ToLower(strings.TrimSpace(req.Protocol))
-			if proto != "tcp" && proto != "udp" && proto != "tcp+udp" {
-				writeError(w, http.StatusBadRequest, "协议仅支持 tcp, udp 或 tcp+udp")
+			name, proto, targetHost, snatIP, err := validateRuleMutation(&req)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
 				return
 			}
 			if err := checkPortConflict(req.ListenPort, proto, 0); err != nil {
@@ -379,7 +458,6 @@ func NewRouter(frontendDir string) http.Handler {
 				return
 			}
 
-			targetHost := strings.TrimSpace(req.TargetHost)
 			isDomain := !iptables.IsIPv4Address(targetHost)
 			now := time.Now()
 			var resolvedIP *string
@@ -397,24 +475,15 @@ func NewRouter(frontendDir string) http.Handler {
 				lastChecked = &now
 			}
 
-			resIPStr := ""
-			if resolvedIP != nil {
-				resIPStr = *resolvedIP
-			}
-			snatVal := iptables.GetLocalSnatIP(resIPStr)
-			if req.SnatIP != nil && iptables.IsIPv4Address(*req.SnatIP) {
-				snatVal = strings.TrimSpace(*req.SnatIP)
-			}
-
 			rule := &model.ForwardRule{
-				Name:          strings.TrimSpace(req.Name),
+				Name:          name,
 				Protocol:      proto,
 				ListenPort:    req.ListenPort,
 				TargetHost:    targetHost,
 				TargetPort:    req.TargetPort,
 				IsDomain:      isDomain,
 				ResolvedIP:    resolvedIP,
-				SnatIP:        &snatVal,
+				SnatIP:        snatIP,
 				Enabled:       req.Enabled,
 				LastCheckedAt: lastChecked,
 				LastChangedAt: lastChanged,
@@ -435,15 +504,19 @@ func NewRouter(frontendDir string) http.Handler {
 					CreatedAt: now,
 				})
 			}
-			allRules, _ := database.DB.ListRules()
-			_, _ = iptables.Mgr.SyncAllRules(allRules)
+			if allRules, err := database.DB.ListRules(); err == nil {
+				if _, err := iptables.Mgr.SyncAllRules(allRules); err != nil {
+					writeError(w, http.StatusInternalServerError, fmt.Sprintf("规则已保存但写入转发引擎失败: %v", err))
+					return
+				}
+			}
 			writeJSON(w, http.StatusOK, enrichRule(created))
 			return
 		}
 		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 	}))
 
-	// 9. 单条规则操作: /api/rules/{id}, /api/rules/{id}/toggle, /api/rules/{id}/reset-traffic
+	// 9. 单条规则操作: /api/rules/{id}, /api/rules/{id}/toggle, /api/rules/{id}/reset-traffic, /api/rules/{id}/resolve
 	mux.HandleFunc("/api/rules/", requireAuth(func(w http.ResponseWriter, r *http.Request, user *model.User) {
 		trimmed := strings.TrimPrefix(r.URL.Path, "/api/rules/")
 		parts := strings.Split(strings.Trim(trimmed, "/"), "/")
@@ -470,20 +543,33 @@ func NewRouter(frontendDir string) http.Handler {
 				if ip, err := iptables.ResolveHostIPv4(rule.TargetHost); err == nil {
 					rule.ResolvedIP = &ip
 					rule.LastError = nil
+				} else {
+					errStr := err.Error()
+					rule.LastError = &errStr
 				}
 			}
-			_ = database.DB.UpdateRule(rule)
-			allRules, _ := database.DB.ListRules()
-			_, _ = iptables.Mgr.SyncAllRules(allRules)
+			if err := database.DB.ToggleRule(rule.ID, rule.Enabled, rule.ResolvedIP, rule.LastError); err != nil {
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("更新规则状态失败: %v", err))
+				return
+			}
+			if allRules, err := database.DB.ListRules(); err == nil {
+				if _, err := iptables.Mgr.SyncAllRules(allRules); err != nil {
+					writeError(w, http.StatusInternalServerError, fmt.Sprintf("同步转发引擎失败: %v", err))
+					return
+				}
+			}
 			writeJSON(w, http.StatusOK, enrichRule(rule))
 			return
 		}
 
 		// /api/rules/{id}/reset-traffic
 		if len(parts) == 2 && parts[1] == "reset-traffic" && r.Method == http.MethodPost {
+			if err := database.DB.ResetRuleTraffic(rule.ID); err != nil {
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("清零流量失败: %v", err))
+				return
+			}
 			rule.UpBytes = 0
 			rule.DownBytes = 0
-			_ = database.DB.UpdateRule(rule)
 			writeJSON(w, http.StatusOK, enrichRule(rule))
 			return
 		}
@@ -500,13 +586,16 @@ func NewRouter(frontendDir string) http.Handler {
 			if err != nil {
 				errStr := err.Error()
 				rule.LastError = &errStr
-				_ = database.DB.UpdateRule(rule)
+				_ = database.DB.UpdateRuleDNS(rule.ID, rule.ResolvedIP, &now, nil, &errStr)
 				writeError(w, http.StatusBadRequest, errStr)
 				return
 			}
 			rule.LastError = nil
 			rule.ResolvedIP = &newIP
-			if oldIP != newIP {
+			var lastChanged *time.Time
+			ipChanged := oldIP != newIP
+			if ipChanged {
+				lastChanged = &now
 				rule.LastChangedAt = &now
 				if rule.IsDomain {
 					var oldPtr *string
@@ -523,9 +612,18 @@ func NewRouter(frontendDir string) http.Handler {
 					})
 				}
 			}
-			_ = database.DB.UpdateRule(rule)
-			allRules, _ := database.DB.ListRules()
-			_, _ = iptables.Mgr.SyncAllRules(allRules)
+			if err := database.DB.UpdateRuleDNS(rule.ID, &newIP, &now, lastChanged, nil); err != nil {
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("保存解析结果失败: %v", err))
+				return
+			}
+			if rule.Enabled && ipChanged {
+				if allRules, err := database.DB.ListRules(); err == nil {
+					if _, err := iptables.Mgr.SyncAllRules(allRules); err != nil {
+						writeError(w, http.StatusInternalServerError, fmt.Sprintf("已更新解析结果但同步转发引擎失败: %v", err))
+						return
+					}
+				}
+			}
 			writeJSON(w, http.StatusOK, map[string]interface{}{
 				"message":     fmt.Sprintf("已刷新解析 [%s] -> %s 并覆盖生效配置", rule.TargetHost, newIP),
 				"resolved_ip": newIP,
@@ -541,12 +639,15 @@ func NewRouter(frontendDir string) http.Handler {
 				writeError(w, http.StatusBadRequest, "参数错误")
 				return
 			}
-			proto := strings.ToLower(strings.TrimSpace(req.Protocol))
+			name, proto, targetHost, snatIP, err := validateRuleMutation(&req)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
 			if err := checkPortConflict(req.ListenPort, proto, ruleID); err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return
 			}
-			targetHost := strings.TrimSpace(req.TargetHost)
 			isDomain := !iptables.IsIPv4Address(targetHost)
 			now := time.Now()
 			oldIP := ""
@@ -563,23 +664,14 @@ func NewRouter(frontendDir string) http.Handler {
 				lastErr = &eStr
 			}
 
-			resIPStr := ""
-			if resolvedIP != nil {
-				resIPStr = *resolvedIP
-			}
-			snatVal := iptables.GetLocalSnatIP(resIPStr)
-			if req.SnatIP != nil && iptables.IsIPv4Address(*req.SnatIP) {
-				snatVal = strings.TrimSpace(*req.SnatIP)
-			}
-
-			rule.Name = strings.TrimSpace(req.Name)
+			rule.Name = name
 			rule.Protocol = proto
 			rule.ListenPort = req.ListenPort
 			rule.TargetHost = targetHost
 			rule.TargetPort = req.TargetPort
 			rule.IsDomain = isDomain
 			rule.ResolvedIP = resolvedIP
-			rule.SnatIP = &snatVal
+			rule.SnatIP = snatIP
 			rule.Enabled = req.Enabled
 			if isDomain {
 				rule.LastCheckedAt = &now
@@ -602,19 +694,33 @@ func NewRouter(frontendDir string) http.Handler {
 				}
 			}
 			rule.LastError = lastErr
-			_ = database.DB.UpdateRule(rule)
+			if err := database.DB.UpdateRule(rule); err != nil {
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("更新规则失败: %v", err))
+				return
+			}
 
-			allRules, _ := database.DB.ListRules()
-			_, _ = iptables.Mgr.SyncAllRules(allRules)
+			if allRules, err := database.DB.ListRules(); err == nil {
+				if _, err := iptables.Mgr.SyncAllRules(allRules); err != nil {
+					writeError(w, http.StatusInternalServerError, fmt.Sprintf("规则已更新但同步转发引擎失败: %v", err))
+					return
+				}
+			}
 			writeJSON(w, http.StatusOK, enrichRule(rule))
 			return
 		}
 
 		// DELETE /api/rules/{id}
 		if len(parts) == 1 && r.Method == http.MethodDelete {
-			_ = database.DB.DeleteRule(ruleID)
-			allRules, _ := database.DB.ListRules()
-			_, _ = iptables.Mgr.SyncAllRules(allRules)
+			if err := database.DB.DeleteRule(ruleID); err != nil {
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("删除规则失败: %v", err))
+				return
+			}
+			if allRules, err := database.DB.ListRules(); err == nil {
+				if _, err := iptables.Mgr.SyncAllRules(allRules); err != nil {
+					writeError(w, http.StatusInternalServerError, fmt.Sprintf("规则已删除但同步转发引擎失败: %v", err))
+					return
+				}
+			}
 			writeJSON(w, http.StatusOK, map[string]string{"message": "规则已删除并从转发引擎中移除"})
 			return
 		}
@@ -622,16 +728,15 @@ func NewRouter(frontendDir string) http.Handler {
 		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 	}))
 
-	// 静态文件托管（支持前后端独立部署，同时支持直接访问根路径加载 Vue 3 应用）
+	// 静态文件托管（仅托管编译后的前端产物目录，不暴露源码目录）
 	if frontendDir != "" {
 		fs := http.FileServer(http.Dir(frontendDir))
 		mux.Handle("/", fs)
 	} else {
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			http.ServeFile(w, r, filepath.Join("..", "frontend", "index.html"))
+			writeError(w, http.StatusNotFound, "前端静态资源尚未编译，请先在 frontend 目录执行 npm run build")
 		})
 	}
 
 	return mux
 }
-

@@ -39,6 +39,8 @@ func init() {
 	rsaExpHex = fmt.Sprintf("%x", big.NewInt(int64(key.PublicKey.E)))
 }
 
+const maxChallengeEntries = 2000
+
 // IssueChallenge 签发等保三级防重放一次性挑战码 (Nonce) 及 RSA-2048 公钥参数
 func IssueChallenge() map[string]string {
 	challengeMu.Lock()
@@ -48,6 +50,25 @@ func IssueChallenge() map[string]string {
 	for k, exp := range challengeStore {
 		if exp.Before(now) {
 			delete(challengeStore, k)
+		}
+	}
+
+	// 限制挑战码缓存上限，防止恶意高频请求耗尽内存
+	for len(challengeStore) >= maxChallengeEntries {
+		var oldestKey string
+		var oldestExp time.Time
+		first := true
+		for k, exp := range challengeStore {
+			if first || exp.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = exp
+				first = false
+			}
+		}
+		if oldestKey != "" {
+			delete(challengeStore, oldestKey)
+		} else {
+			break
 		}
 	}
 
@@ -137,7 +158,8 @@ var (
 
 // ValidateGrade3Password 校验网络安全等级保护三级（GB/T 22239-2019）口令复杂度
 func ValidateGrade3Password(password string, username string) error {
-	if len(password) < 8 || len(password) > 64 {
+	runes := []rune(password)
+	if len(runes) < 8 || len(runes) > 64 {
 		return errors.New("密码长度必须为 8 ~ 64 位（等保三级要求）")
 	}
 	if !reUpper.MatchString(password) || !reLower.MatchString(password) ||
@@ -147,8 +169,8 @@ func ValidateGrade3Password(password string, username string) error {
 	if username != "" && strings.Contains(strings.ToLower(password), strings.ToLower(username)) {
 		return errors.New("密码不能包含账号名称（等保三级要求）")
 	}
-	for i := 0; i+3 < len(password); i++ {
-		if password[i] == password[i+1] && password[i] == password[i+2] && password[i] == password[i+3] {
+	for i := 0; i+3 < len(runes); i++ {
+		if runes[i] == runes[i+1] && runes[i] == runes[i+2] && runes[i] == runes[i+3] {
 			return errors.New("密码不能包含连续 4 个及以上相同字符（等保三级要求）")
 		}
 	}
@@ -210,13 +232,25 @@ func VerifyPassword(plainPassword, storedHash string) bool {
 	return subtle.ConstantTimeCompare([]byte(expected), []byte(storedHash)) == 1
 }
 
+// PasswordVersion 计算密码哈希的短指纹（用于密码变更后立即吊销旧 JWT，不依赖服务器与数据库时区）
+func PasswordVersion(passwordHash string) string {
+	sum := sha256.Sum256([]byte(passwordHash))
+	return hex.EncodeToString(sum[:8])
+}
+
 // CreateAccessToken 签发 HS256 JWT Token
-func CreateAccessToken(username string) (string, error) {
+func CreateAccessToken(username string, passwordHash string) (string, error) {
+	cfg := config.Snapshot()
+	expireHours := cfg.Server.JWTExpireHours
+	if expireHours <= 0 {
+		expireHours = 24
+	}
 	headerJSON := `{"alg":"HS256","typ":"JWT"}`
 	now := time.Now().UTC()
-	exp := now.Add(time.Duration(config.Global.Server.JWTExpireHours) * time.Hour)
+	exp := now.Add(time.Duration(expireHours) * time.Hour)
 	payloadMap := map[string]interface{}{
 		"sub": username,
+		"pv":  PasswordVersion(passwordHash),
 		"iat": now.Unix(),
 		"exp": exp.Unix(),
 	}
@@ -226,41 +260,50 @@ func CreateAccessToken(username string) (string, error) {
 	pEnc := base64.RawURLEncoding.EncodeToString(payloadBytes)
 	signingInput := hEnc + "." + pEnc
 
-	mac := hmac.New(sha256.New, []byte(config.Global.Server.JWTSecret))
+	mac := hmac.New(sha256.New, []byte(cfg.Server.JWTSecret))
 	mac.Write([]byte(signingInput))
 	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 
 	return signingInput + "." + sig, nil
 }
 
-// VerifyAccessToken 校验 HS256 JWT Token 并返回用户名
-func VerifyAccessToken(token string) (string, error) {
+// VerifyAccessTokenWithClaims 校验 HS256 JWT Token 并返回用户名与密码版本指纹
+func VerifyAccessTokenWithClaims(token string) (string, string, error) {
+	cfg := config.Snapshot()
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return "", errors.New("无效的登录凭证")
+		return "", "", errors.New("无效的登录凭证")
 	}
 	signingInput := parts[0] + "." + parts[1]
-	mac := hmac.New(sha256.New, []byte(config.Global.Server.JWTSecret))
+	mac := hmac.New(sha256.New, []byte(cfg.Server.JWTSecret))
 	mac.Write([]byte(signingInput))
 	expectedSig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 
 	if subtle.ConstantTimeCompare([]byte(parts[2]), []byte(expectedSig)) != 1 {
-		return "", errors.New("无效的登录凭证签名")
+		return "", "", errors.New("无效的登录凭证签名")
 	}
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return "", errors.New("凭证载荷解析失败")
+		return "", "", errors.New("凭证载荷解析失败")
 	}
 	var claims struct {
 		Sub string `json:"sub"`
+		PV  string `json:"pv"`
+		Iat int64  `json:"iat"`
 		Exp int64  `json:"exp"`
 	}
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil || claims.Sub == "" {
-		return "", errors.New("凭证内容无效")
+		return "", "", errors.New("凭证内容无效")
 	}
 	if time.Now().UTC().Unix() > claims.Exp {
-		return "", errors.New("登录会话已过期，请重新登录")
+		return "", "", errors.New("登录会话已过期，请重新登录")
 	}
-	return claims.Sub, nil
+	return claims.Sub, claims.PV, nil
+}
+
+// VerifyAccessToken 校验 HS256 JWT Token 并返回用户名
+func VerifyAccessToken(token string) (string, error) {
+	sub, _, err := VerifyAccessTokenWithClaims(token)
+	return sub, err
 }
 

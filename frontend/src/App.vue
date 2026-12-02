@@ -99,7 +99,9 @@
           <div>
             <div class="stat-header">
               <span class="stat-title">动态域名监控 (DDNS)</span>
-              <span class="badge badge-green">运行中</span>
+              <span class="badge" :class="status.dns_watcher.is_running ? 'badge-green' : 'badge-yellow'">
+                {{ status.dns_watcher.is_running ? "运行中" : "已停止" }}
+              </span>
             </div>
             <div class="stat-main">
               <span class="stat-number">{{ status.domain_rules }}</span>
@@ -111,7 +113,9 @@
               检测周期: <strong style="color:var(--text);">{{ status.dns_watcher.interval_seconds }}</strong> 秒
             </span>
             <div style="display:flex; align-items:center; gap:6px;">
-              <button class="btn btn-outline btn-sm" style="padding: 3px 9px;" @click="triggerDnsCheckNow">刷新解析</button>
+              <button class="btn btn-outline btn-sm" style="padding: 3px 9px;" :disabled="checkingDns" @click="triggerDnsCheckNow">
+                {{ checkingDns ? "刷新中..." : "刷新解析" }}
+              </button>
               <button class="btn btn-outline btn-sm" style="padding: 3px 9px;" @click="openIntervalModal">调整周期</button>
             </div>
           </div>
@@ -167,14 +171,18 @@
       <!-- 工具栏 -->
       <div class="toolbar">
         <div class="tabs">
-          <button class="tab-btn" :class="{ active: activeTab === 'rules' }" @click="activeTab = 'rules'">转发规则管理</button>
-          <button class="tab-btn" :class="{ active: activeTab === 'logs' }" @click="activeTab = 'logs'">域名 IP 变更日志</button>
-          <button class="tab-btn" :class="{ active: activeTab === 'preview' }" @click="activeTab = 'preview'">底层 iptables 规则预览</button>
+          <button class="tab-btn" :class="{ active: activeTab === 'rules' }" @click="switchTab('rules')">转发规则管理</button>
+          <button class="tab-btn" :class="{ active: activeTab === 'logs' }" @click="switchTab('logs')">域名 IP 变更日志</button>
+          <button class="tab-btn" :class="{ active: activeTab === 'preview' }" @click="switchTab('preview')">底层 iptables 规则预览</button>
         </div>
 
         <div class="action-group">
-          <button class="btn btn-outline" @click="triggerDnsCheckNow">立即检测域名 IP</button>
-          <button class="btn btn-outline" @click="forceSyncIptables">强制重写 iptables</button>
+          <button class="btn btn-outline" :disabled="checkingDns" @click="triggerDnsCheckNow">
+            {{ checkingDns ? "检测中..." : "立即检测域名 IP" }}
+          </button>
+          <button class="btn btn-outline" :disabled="syncingIptables" @click="forceSyncIptables">
+            {{ syncingIptables ? "同步中..." : "强制重写 iptables" }}
+          </button>
           <button class="btn" @click="openRuleModal()">+ 新增转发规则</button>
         </div>
       </div>
@@ -370,8 +378,14 @@
           <div class="form-group">
             <label class="form-label">回程 SNAT 本机网卡 IP</label>
             <select v-model="ruleForm.snat_ip" class="form-control">
-              <option :value="status.iptables.default_snat_ip">
+              <option value="">
                 自动匹配本机路由网卡 IP ({{ status.iptables.default_snat_ip || "默认" }})
+              </option>
+              <option
+                v-if="ruleForm.snat_ip && !status.iptables.local_nics.some((n) => n.ip === ruleForm.snat_ip)"
+                :value="ruleForm.snat_ip"
+              >
+                当前已指定 IP: {{ ruleForm.snat_ip }}
               </option>
               <option v-for="nic in status.iptables.local_nics" :key="nic.ip" :value="nic.ip">
                 本机网卡 {{ nic.interface }}: {{ nic.ip }}
@@ -384,8 +398,10 @@
             <label for="ruleEnabledChk" style="font-size:13.5px; cursor:pointer;">保存后立即启用并写入转发引擎</label>
           </div>
           <div class="modal-footer">
-            <button type="button" class="btn btn-outline" @click="showRuleModal = false">取消</button>
-            <button type="submit" class="btn">保存并生效</button>
+            <button type="button" class="btn btn-outline" :disabled="submittingRule" @click="showRuleModal = false">取消</button>
+            <button type="submit" class="btn" :disabled="submittingRule">
+              {{ submittingRule ? "保存中..." : "保存并生效" }}
+            </button>
           </div>
         </form>
       </div>
@@ -405,8 +421,10 @@
             <div class="form-hint">建议设置为 30 ~ 300 秒。当检测到域名解析 IP 改变时，将自动更新转发规则。</div>
           </div>
           <div class="modal-footer">
-            <button type="button" class="btn btn-outline" @click="showIntervalModal = false">取消</button>
-            <button type="submit" class="btn">保存设置</button>
+            <button type="button" class="btn btn-outline" :disabled="submittingInterval" @click="showIntervalModal = false">取消</button>
+            <button type="submit" class="btn" :disabled="submittingInterval">
+              {{ submittingInterval ? "保存中..." : "保存设置" }}
+            </button>
           </div>
         </form>
       </div>
@@ -432,8 +450,10 @@
             </div>
           </div>
           <div class="modal-footer">
-            <button type="button" class="btn btn-outline" @click="showPasswordModal = false">取消</button>
-            <button type="submit" class="btn">加密提交修改</button>
+            <button type="button" class="btn btn-outline" :disabled="submittingPassword" @click="showPasswordModal = false">取消</button>
+            <button type="submit" class="btn" :disabled="submittingPassword">
+              {{ submittingPassword ? "提交中..." : "加密提交修改" }}
+            </button>
           </div>
         </form>
       </div>
@@ -446,12 +466,21 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onUnmounted } from "vue";
-import { apiRequest, getToken, clearAuthStorage, TOKEN_KEY, USER_KEY } from "./api/index.js";
+import { ref, reactive, onMounted, onUnmounted } from "vue";
+import {
+  apiRequest,
+  getToken,
+  clearAuthStorage,
+  setUnauthorizedHandler,
+  TOKEN_KEY,
+  USER_KEY,
+  SESSION_TIMEOUT_KEY,
+} from "./api/index.js";
 import { encryptLoginCredentials, encryptPasswordPayload } from "./utils/crypto.js";
 
 const isLoggedIn = ref(Boolean(getToken()));
 const currentUser = ref(sessionStorage.getItem(USER_KEY) || "admin");
+const sessionTimeoutMinutes = ref(Number(sessionStorage.getItem(SESSION_TIMEOUT_KEY)) || 30);
 const loggingIn = ref(false);
 const loginError = ref("");
 const activeTab = ref("rules");
@@ -494,6 +523,11 @@ const showRuleModal = ref(false);
 const showIntervalModal = ref(false);
 const showPasswordModal = ref(false);
 const testingDb = ref(false);
+const submittingRule = ref(false);
+const submittingInterval = ref(false);
+const submittingPassword = ref(false);
+const checkingDns = ref(false);
+const syncingIptables = ref(false);
 
 const ruleForm = reactive({
   id: null,
@@ -518,6 +552,28 @@ function showToast(msg, isError = false) {
   toastTimer = setTimeout(() => {
     toast.visible = false;
   }, 3200);
+}
+
+// ==================== 等保三级无操作会话超时自动登出 ====================
+let lastActivityAt = Date.now();
+let lastActivityMark = 0;
+const ACTIVITY_EVENTS = ["mousemove", "mousedown", "keydown", "scroll", "touchstart", "click"];
+
+function recordUserActivity() {
+  const now = Date.now();
+  if (now - lastActivityMark >= 1000) {
+    lastActivityAt = now;
+    lastActivityMark = now;
+  }
+}
+
+function checkIdleTimeout() {
+  if (!isLoggedIn.value) return;
+  const timeoutMs = Math.max(1, sessionTimeoutMinutes.value) * 60 * 1000;
+  if (Date.now() - lastActivityAt >= timeoutMs) {
+    handleLogout(false);
+    showToast(`已超过 ${sessionTimeoutMinutes.value} 分钟无操作，为保障安全已自动退出登录`, true);
+  }
 }
 
 function formatTime(isoStr) {
@@ -550,6 +606,15 @@ function formatSpeed(bytesPerSec) {
   return formatBytes(b) + "/s";
 }
 
+function switchTab(tab) {
+  activeTab.value = tab;
+  if (tab === "logs") {
+    loadDnsLogs();
+  } else if (tab === "preview") {
+    loadSystemStatus();
+  }
+}
+
 async function handleLogin() {
   loginError.value = "";
   loggingIn.value = true;
@@ -569,8 +634,12 @@ async function handleLogin() {
         nonce: challenge.nonce,
       }),
     });
+    const timeoutMin = Number(data.session_timeout_minutes) || 30;
     sessionStorage.setItem(TOKEN_KEY, data.access_token);
     sessionStorage.setItem(USER_KEY, data.username);
+    sessionStorage.setItem(SESSION_TIMEOUT_KEY, String(timeoutMin));
+    sessionTimeoutMinutes.value = timeoutMin;
+    lastActivityAt = Date.now();
     currentUser.value = data.username;
     loginForm.username = "";
     isLoggedIn.value = true;
@@ -585,13 +654,18 @@ async function handleLogin() {
 function handleLogout(notify = true) {
   clearAuthStorage();
   isLoggedIn.value = false;
+  showRuleModal.value = false;
+  showIntervalModal.value = false;
+  showPasswordModal.value = false;
   if (notify) showToast("已安全退出登录");
 }
+
+setUnauthorizedHandler(() => handleLogout(false));
 
 async function loadSystemStatus() {
   if (!isLoggedIn.value) return;
   try {
-    const st = await apiRequest("/api/status", {}, () => handleLogout(false));
+    const st = await apiRequest("/api/status");
     Object.assign(status, st);
   } catch (err) {
     console.error(err);
@@ -601,7 +675,7 @@ async function loadSystemStatus() {
 async function loadRules() {
   if (!isLoggedIn.value) return;
   try {
-    rules.value = await apiRequest("/api/rules", {}, () => handleLogout(false));
+    rules.value = await apiRequest("/api/rules");
   } catch (err) {
     console.error(err);
   }
@@ -610,13 +684,14 @@ async function loadRules() {
 async function loadDnsLogs() {
   if (!isLoggedIn.value) return;
   try {
-    dnsLogs.value = await apiRequest("/api/dns/logs", {}, () => handleLogout(false));
+    dnsLogs.value = await apiRequest("/api/dns/logs");
   } catch (err) {
     console.error(err);
   }
 }
 
 async function testDbConnection() {
+  if (testingDb.value) return;
   testingDb.value = true;
   try {
     const res = await apiRequest("/api/db/test", { method: "POST" });
@@ -637,7 +712,7 @@ function openRuleModal(r = null) {
     ruleForm.listen_port = r.listen_port;
     ruleForm.target_host = r.target_host;
     ruleForm.target_port = r.target_port;
-    ruleForm.snat_ip = r.snat_ip || status.iptables.default_snat_ip || "";
+    ruleForm.snat_ip = r.snat_ip || "";
     ruleForm.enabled = r.enabled;
   } else {
     ruleForm.id = null;
@@ -646,13 +721,15 @@ function openRuleModal(r = null) {
     ruleForm.listen_port = "";
     ruleForm.target_host = "";
     ruleForm.target_port = "";
-    ruleForm.snat_ip = status.iptables.default_snat_ip || "";
+    ruleForm.snat_ip = "";
     ruleForm.enabled = true;
   }
   showRuleModal.value = true;
 }
 
 async function submitRule() {
+  if (submittingRule.value) return;
+  submittingRule.value = true;
   const payload = {
     name: ruleForm.name.trim(),
     protocol: ruleForm.protocol,
@@ -680,6 +757,8 @@ async function submitRule() {
     await Promise.all([loadRules(), loadSystemStatus(), loadDnsLogs()]);
   } catch (err) {
     showToast(err.message, true);
+  } finally {
+    submittingRule.value = false;
   }
 }
 
@@ -716,13 +795,17 @@ async function deleteRule(r) {
 }
 
 async function triggerDnsCheckNow() {
+  if (checkingDns.value) return;
+  checkingDns.value = true;
   try {
     showToast("正在刷新所有域名解析并覆盖生效 IP 配置...");
     const res = await apiRequest("/api/dns/check-now", { method: "POST" });
-    showToast(`刷新完成：已解析 ${res.checked_count} 条域名规则并覆盖配置（其中 ${res.changed_count} 条 IP 发生变更）`);
+    showToast(`刷新完成：已解析 ${res.checked_count} 条域名规则（其中 ${res.changed_count} 条 IP 发生变更）`);
     await Promise.all([loadRules(), loadSystemStatus(), loadDnsLogs()]);
   } catch (err) {
     showToast(err.message, true);
+  } finally {
+    checkingDns.value = false;
   }
 }
 
@@ -737,12 +820,16 @@ async function refreshRuleDns(r) {
 }
 
 async function forceSyncIptables() {
+  if (syncingIptables.value) return;
+  syncingIptables.value = true;
   try {
     const res = await apiRequest("/api/rules/sync", { method: "POST" });
     showToast(res.message);
     await loadSystemStatus();
   } catch (err) {
     showToast(err.message, true);
+  } finally {
+    syncingIptables.value = false;
   }
 }
 
@@ -752,6 +839,8 @@ function openIntervalModal() {
 }
 
 async function submitInterval() {
+  if (submittingInterval.value) return;
+  submittingInterval.value = true;
   try {
     const res = await apiRequest("/api/dns/interval", {
       method: "PUT",
@@ -762,10 +851,14 @@ async function submitInterval() {
     await loadSystemStatus();
   } catch (err) {
     showToast(err.message, true);
+  } finally {
+    submittingInterval.value = false;
   }
 }
 
 async function submitPassword() {
+  if (submittingPassword.value) return;
+  submittingPassword.value = true;
   try {
     const challenge = await apiRequest("/api/auth/challenge");
     const encrypted_old_password = encryptPasswordPayload(pwdForm.old_password, challenge);
@@ -778,30 +871,53 @@ async function submitPassword() {
         nonce: challenge.nonce,
       }),
     });
+    if (res.access_token) {
+      sessionStorage.setItem(TOKEN_KEY, res.access_token);
+    }
     showToast(res.message);
     pwdForm.old_password = "";
     pwdForm.new_password = "";
     showPasswordModal.value = false;
   } catch (err) {
     showToast(err.message, true);
+  } finally {
+    submittingPassword.value = false;
   }
 }
 
 let pollTimer = null;
+let isPolling = false;
+let pollCount = 0;
+
+async function pollDashboard() {
+  if (!isLoggedIn.value) return;
+  checkIdleTimeout();
+  if (!isLoggedIn.value || isPolling || document.hidden) return;
+  isPolling = true;
+  pollCount++;
+  try {
+    const tasks = [loadSystemStatus(), loadRules()];
+    if (activeTab.value === "logs" && pollCount % 4 === 0) {
+      tasks.push(loadDnsLogs());
+    }
+    await Promise.all(tasks);
+  } finally {
+    isPolling = false;
+  }
+}
+
 onMounted(() => {
+  lastActivityAt = Date.now();
+  ACTIVITY_EVENTS.forEach((evt) => window.addEventListener(evt, recordUserActivity, { passive: true }));
   if (isLoggedIn.value) {
     Promise.all([loadSystemStatus(), loadRules(), loadDnsLogs()]);
   }
-  pollTimer = setInterval(() => {
-    if (isLoggedIn.value) {
-      loadSystemStatus();
-      loadRules();
-    }
-  }, 1500);
+  pollTimer = setInterval(pollDashboard, 1500);
 });
 
 onUnmounted(() => {
   if (pollTimer) clearInterval(pollTimer);
+  ACTIVITY_EVENTS.forEach((evt) => window.removeEventListener(evt, recordUserActivity));
 });
 </script>
 

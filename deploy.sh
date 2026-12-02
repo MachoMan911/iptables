@@ -30,17 +30,24 @@ load_user_env() {
     export NVM_DIR="${NVM_DIR:-/root/.nvm}"
     [[ -s "${NVM_DIR}/nvm.sh" ]] && source "${NVM_DIR}/nvm.sh" >/dev/null 2>&1
 
-    # 自动探测 nvm / 宝塔 / 常见高版本 Node.js 目录并置于 PATH 最前，防止被 /usr/bin 或 /usr/local/bin 下的旧版 node 抢占
-    local node_dirs=()
+    # 自动探测 nvm / 宝塔 / 常见高版本 Node.js 目录并置于 PATH 最前，按真实 node 版本号而非路径前缀排序
+    local best_node_bin=""
+    local best_ver_key=""
     for d in /root/.nvm/versions/node/*/bin "${real_home}"/.nvm/versions/node/*/bin /www/server/nodejs/*/bin /www/server/nvm/versions/node/*/bin /usr/local/node*/bin; do
         if [[ -x "${d}/node" ]]; then
-            node_dirs+=("${d}")
+            local ver_raw ver_key
+            ver_raw="$("${d}/node" -v 2>/dev/null | sed 's/^v//' || true)"
+            if [[ "${ver_raw}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+                ver_key="$(printf '%05d.%05d.%05d' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}")"
+                if [[ -z "${best_ver_key}" ]] || [[ "${ver_key}" > "${best_ver_key}" ]]; then
+                    best_ver_key="${ver_key}"
+                    best_node_bin="${d}"
+                fi
+            fi
         fi
     done
-    if [[ ${#node_dirs[@]} -gt 0 ]]; then
-        local latest_node_bin
-        latest_node_bin="$(printf '%s\n' "${node_dirs[@]}" | sort -V | tail -n 1)"
-        export PATH="${latest_node_bin}:${PATH}"
+    if [[ -n "${best_node_bin}" ]]; then
+        export PATH="${best_node_bin}:${PATH}"
     fi
 
     # 将 Go 常见安装路径追加到 PATH 末尾（绝不把 /usr/local/bin 放到 PATH 最前面覆盖用户环境）
@@ -219,33 +226,79 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# 从 YAML 配置文件中安全提取指定段落的键值（兼容带引号及含 #/@ 等特殊符号的密码）
+# 转义 YAML 双引号字符串中的反斜杠与双引号
+yaml_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    printf '%s' "${s}"
+}
+
+# 原子替换可执行文件，避免 Linux 下直接 cp 覆盖运行中进程二进制触发 Text file busy
+install_binary_atomic() {
+    local src="$1"
+    local dst="$2"
+    local tmp="${dst}.new.$$"
+    cp -f "${src}" "${tmp}"
+    chmod +x "${tmp}"
+    mv -f "${tmp}" "${dst}"
+}
+
+# 从 YAML 配置文件中安全提取指定段落的键值（兼容带引号、行尾注释及含 #/@ 等特殊符号的密码）
 yaml_get() {
     local file="$1"
     local section="$2"
     local key="$3"
     [[ -f "${file}" ]] || return 0
     awk -v sec="${section}" -v k="${key}" '
-        /^[a-zA-Z0-9_]+:[[:space:]]*$/ {
+        /^[a-zA-Z0-9_]+:[[:space:]]*(#.*)?$/ {
             line = $0
-            sub(/:[[:space:]]*$/, "", line)
+            sub(/:[[:space:]]*(#.*)?$/, "", line)
             cur_sec = line
             next
         }
         cur_sec == sec {
             if (match($0, "^[[:space:]]+" k ":[[:space:]]*")) {
                 val = substr($0, RLENGTH + 1)
-                if (substr(val, 1, 1) == "\"") {
-                    sub(/^"/, "", val)
-                    sub(/"[[:space:]]*$/, "", val)
-                } else if (substr(val, 1, 1) == "\x27") {
-                    sub(/^\x27/, "", val)
-                    sub(/\x27[[:space:]]*$/, "", val)
+                first = substr(val, 1, 1)
+                if (first == "\"") {
+                    out = ""
+                    esc = 0
+                    for (i = 2; i <= length(val); i++) {
+                        ch = substr(val, i, 1)
+                        if (esc) {
+                            out = out ch
+                            esc = 0
+                        } else if (ch == "\\") {
+                            esc = 1
+                        } else if (ch == "\"") {
+                            break
+                        } else {
+                            out = out ch
+                        }
+                    }
+                    print out
+                } else if (first == "\x27") {
+                    out = ""
+                    for (i = 2; i <= length(val); i++) {
+                        ch = substr(val, i, 1)
+                        if (ch == "\x27") {
+                            if (substr(val, i + 1, 1) == "\x27") {
+                                out = out "\x27"
+                                i++
+                            } else {
+                                break
+                            }
+                        } else {
+                            out = out ch
+                        }
+                    }
+                    print out
                 } else {
                     sub(/[[:space:]]+#.*$/, "", val)
                     sub(/[[:space:]]+$/, "", val)
+                    print val
                 }
-                print val
                 exit
             }
         }
@@ -532,29 +585,38 @@ prompt_config() {
 write_config_file() {
     local cfg_file="$1"
     local jwt_uuid="${SAVED_JWT_SECRET:-$(generate_uuid)}"
+    local esc_host esc_jwt esc_db_host esc_db_user esc_db_pass esc_db_name esc_adm_user esc_adm_pass
+    esc_host="$(yaml_escape "${SERVER_HOST}")"
+    esc_jwt="$(yaml_escape "${jwt_uuid}")"
+    esc_db_host="$(yaml_escape "${MYSQL_HOST}")"
+    esc_db_user="$(yaml_escape "${MYSQL_USER}")"
+    esc_db_pass="$(yaml_escape "${MYSQL_PASSWORD}")"
+    esc_db_name="$(yaml_escape "${MYSQL_DATABASE}")"
+    esc_adm_user="$(yaml_escape "${ADMIN_USER}")"
+    esc_adm_pass="$(yaml_escape "${ADMIN_PASSWORD}")"
 
     cat > "${cfg_file}" <<EOF
 # 面壁者转发 - Go 后端配置文件
 # 由 deploy.sh 自动生成于 $(date '+%Y-%m-%d %H:%M:%S')
 
 server:
-  host: "${SERVER_HOST}"
+  host: "${esc_host}"
   port: ${SERVER_PORT}
-  jwt_secret: "${jwt_uuid}"
+  jwt_secret: "${esc_jwt}"
   jwt_expire_hours: 24
 
 mysql:
-  host: "${MYSQL_HOST}"
+  host: "${esc_db_host}"
   port: ${MYSQL_PORT}
-  user: "${MYSQL_USER}"
-  password: "${MYSQL_PASSWORD}"
+  user: "${esc_db_user}"
+  password: "${esc_db_pass}"
   # 支持任意自定义数据库名，程序启动时会自动创建该数据库及所需表结构
-  database: "${MYSQL_DATABASE}"
+  database: "${esc_db_name}"
   charset: "utf8mb4"
 
 auth:
-  initial_admin_user: "${ADMIN_USER}"
-  initial_admin_password: "${ADMIN_PASSWORD}"
+  initial_admin_user: "${esc_adm_user}"
+  initial_admin_password: "${esc_adm_pass}"
   max_failed_attempts: 5
   lockout_minutes: 15
   session_timeout_minutes: 30
@@ -733,8 +795,7 @@ case "${COMMAND}" in
 
         info "正在部署文件到 ${INSTALL_DIR}..."
         mkdir -p "${INSTALL_DIR}/frontend"
-        cp -f "${BACKEND_DIR}/wallfacer-backend" "${INSTALL_DIR}/wallfacer-backend"
-        chmod +x "${INSTALL_DIR}/wallfacer-backend"
+        install_binary_atomic "${BACKEND_DIR}/wallfacer-backend" "${INSTALL_DIR}/wallfacer-backend"
         cp -f "${PROJECT_ROOT}/init.sql" "${INSTALL_DIR}/init.sql"
 
         if [[ -d "${FRONTEND_DIR}/dist" ]]; then
@@ -784,9 +845,13 @@ case "${COMMAND}" in
         ;;
 
     update)
+        if [[ "${OS_TYPE}" == "linux" ]] && [[ "${EUID}" -ne 0 ]]; then
+            error "在 Linux 上热更新并重启 systemd 服务需要 root 权限，请使用: sudo ./deploy.sh update"
+        fi
         inspect_running_process_and_config
         info "正在执行一键热更新 (目标目录: ${INSTALL_DIR}，完整保留现有配置与 MySQL 连接信息)..."
         cfg_backup=""
+        trap '[[ -n "${cfg_backup:-}" ]] && rm -f "${cfg_backup}"' EXIT
         if [[ -f "${INSTALL_DIR}/config.yaml" ]]; then
             cfg_backup="$(mktemp /tmp/wallfacer_cfg_XXXXXX)"
             cp -f "${INSTALL_DIR}/config.yaml" "${cfg_backup}"
@@ -797,8 +862,7 @@ case "${COMMAND}" in
         build_frontend
         build_backend "${OS_TYPE}" "${ARCH_TYPE}" "${BACKEND_DIR}/wallfacer-backend"
         mkdir -p "${INSTALL_DIR}/frontend"
-        cp -f "${BACKEND_DIR}/wallfacer-backend" "${INSTALL_DIR}/wallfacer-backend"
-        chmod +x "${INSTALL_DIR}/wallfacer-backend"
+        install_binary_atomic "${BACKEND_DIR}/wallfacer-backend" "${INSTALL_DIR}/wallfacer-backend"
         if [[ -d "${FRONTEND_DIR}/dist" ]]; then
             rm -rf "${INSTALL_DIR}/frontend/dist"
             cp -R "${FRONTEND_DIR}/dist" "${INSTALL_DIR}/frontend/dist"
@@ -807,6 +871,7 @@ case "${COMMAND}" in
             cp -f "${cfg_backup}" "${INSTALL_DIR}/config.yaml"
             chmod 600 "${INSTALL_DIR}/config.yaml"
             rm -f "${cfg_backup}"
+            cfg_backup=""
         elif [[ ! -f "${INSTALL_DIR}/config.yaml" ]]; then
             write_config_file "${INSTALL_DIR}/config.yaml"
         fi
@@ -816,6 +881,9 @@ case "${COMMAND}" in
         ;;
 
     unlock|restart)
+        if [[ "${OS_TYPE}" == "linux" ]] && [[ "${EUID}" -ne 0 ]]; then
+            error "在 Linux 上重启服务需要 root 权限，请使用: sudo ./deploy.sh ${COMMAND}"
+        fi
         inspect_running_process_and_config
         info "正在重启服务（自动清零所有账号的登录失败锁定状态）..."
         if [[ "${OS_TYPE}" == "linux" ]] && command -v systemctl >/dev/null 2>&1; then
@@ -827,6 +895,9 @@ case "${COMMAND}" in
         ;;
 
     stop)
+        if [[ "${OS_TYPE}" == "linux" ]] && [[ "${EUID}" -ne 0 ]]; then
+            error "在 Linux 上停止服务需要 root 权限，请使用: sudo ./deploy.sh stop"
+        fi
         inspect_running_process_and_config
         if [[ "${OS_TYPE}" == "linux" ]] && command -v systemctl >/dev/null 2>&1; then
             systemctl stop "${SERVICE_NAME}"

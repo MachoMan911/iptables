@@ -32,6 +32,8 @@ func main() {
 	if err := config.Load(cfgPath); err != nil {
 		log.Fatalf("加载配置失败: %v", err)
 	}
+	// 根据已加载的 config.yaml 重新初始化 iptables 管理器配置（chain_prefix / dry_run 等）
+	iptables.Mgr.ReloadConfig()
 
 	if err := database.DB.Init(); err != nil {
 		log.Printf("初始化数据库提示: %v", err)
@@ -40,7 +42,9 @@ func main() {
 	// 启动时做一次域名检测并同步所有规则
 	dns.GlobalWatcher.CheckAllDomains()
 	if rules, err := database.DB.ListRules(); err == nil {
-		_, _ = iptables.Mgr.SyncAllRules(rules)
+		if _, err := iptables.Mgr.SyncAllRules(rules); err != nil {
+			log.Printf("启动同步转发规则提示: %v", err)
+		}
 	}
 
 	// 启动后台域名定时检测器
@@ -61,12 +65,8 @@ func main() {
 		filepath.Join(exeDir, "..", "frontend", "dist"),
 		filepath.Join("..", "frontend", "dist"),
 		filepath.Join("frontend", "dist"),
-		filepath.Join(exeDir, "frontend"),
-		filepath.Join(exeDir, "..", "frontend"),
-		filepath.Join("..", "frontend"),
-		"./frontend",
 	}
-	frontendDir := "./frontend"
+	frontendDir := ""
 	for _, c := range candidates {
 		if _, err := os.Stat(filepath.Join(c, "index.html")); err == nil {
 			frontendDir = c
@@ -74,8 +74,9 @@ func main() {
 		}
 	}
 
-	addr := fmt.Sprintf("%s:%d", config.Global.Server.Host, config.Global.Server.Port)
-	log.Printf("面壁者转发 (Go Backend) 已启动，监听地址: http://%s (当前数据库: %s)", addr, config.Global.MySQL.Database)
+	snap := config.Snapshot()
+	addr := fmt.Sprintf("%s:%d", snap.Server.Host, snap.Server.Port)
+	log.Printf("面壁者转发 (Go Backend) 已启动，监听地址: http://%s (当前数据库: %s)", addr, snap.MySQL.Database)
 	if err := http.ListenAndServe(addr, handler.NewRouter(frontendDir)); err != nil {
 		log.Fatalf("服务异常退出: %v", err)
 	}

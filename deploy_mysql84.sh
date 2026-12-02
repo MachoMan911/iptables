@@ -26,6 +26,14 @@ NC='\033[0m'
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# 转义 MySQL 单引号字符串中的反斜杠与单引号
+sql_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\'/\\\'}"
+    printf '%s' "${s}"
+}
+
 # 生成符合强口令策略的随机密码 (包含大小写字母、数字、特殊符号，避免引起 Shell 转义歧义的字符)
 generate_strong_password() {
     local rand_str=""
@@ -263,7 +271,7 @@ default-time-zone = '+08:00'
 max_connections = 1000
 max_connect_errors = 1000
 innodb_buffer_pool_size = 256M
-innodb_log_file_size = 64M
+innodb_redo_log_capacity = 128M
 innodb_flush_log_at_trx_commit = 1
 slow_query_log = 1
 long_query_time = 2
@@ -312,18 +320,21 @@ EOF
 
     # 确保 root 密码与业务账号权限配置到位（兼容数据目录已存在的情况）
     local host_scope="%"
+    local esc_root_pwd esc_app_pwd
+    esc_root_pwd="$(sql_escape "${MYSQL_ROOT_PASSWORD}")"
+    esc_app_pwd="$(sql_escape "${MYSQL_APP_PASSWORD}")"
     local init_sql_cmd="
-ALTER USER 'root'@'localhost' IDENTIFIED BY '${MYSQL_ROOT_PASSWORD}';
-ALTER USER 'root'@'%' IDENTIFIED BY '${MYSQL_ROOT_PASSWORD}';
+ALTER USER 'root'@'localhost' IDENTIFIED BY '${esc_root_pwd}';
+ALTER USER IF EXISTS 'root'@'%' IDENTIFIED BY '${esc_root_pwd}';
 CREATE DATABASE IF NOT EXISTS \`${MYSQL_DATABASE}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 "
     if [[ "${MYSQL_APP_USER}" != "root" ]]; then
         init_sql_cmd+="
-CREATE USER IF NOT EXISTS '${MYSQL_APP_USER}'@'localhost' IDENTIFIED BY '${MYSQL_APP_PASSWORD}';
-ALTER USER '${MYSQL_APP_USER}'@'localhost' IDENTIFIED BY '${MYSQL_APP_PASSWORD}';
+CREATE USER IF NOT EXISTS '${MYSQL_APP_USER}'@'localhost' IDENTIFIED BY '${esc_app_pwd}';
+ALTER USER '${MYSQL_APP_USER}'@'localhost' IDENTIFIED BY '${esc_app_pwd}';
 GRANT ALL PRIVILEGES ON \`${MYSQL_DATABASE}\`.* TO '${MYSQL_APP_USER}'@'localhost';
-CREATE USER IF NOT EXISTS '${MYSQL_APP_USER}'@'${host_scope}' IDENTIFIED BY '${MYSQL_APP_PASSWORD}';
-ALTER USER '${MYSQL_APP_USER}'@'${host_scope}' IDENTIFIED BY '${MYSQL_APP_PASSWORD}';
+CREATE USER IF NOT EXISTS '${MYSQL_APP_USER}'@'${host_scope}' IDENTIFIED BY '${esc_app_pwd}';
+ALTER USER '${MYSQL_APP_USER}'@'${host_scope}' IDENTIFIED BY '${esc_app_pwd}';
 GRANT ALL PRIVILEGES ON \`${MYSQL_DATABASE}\`.* TO '${MYSQL_APP_USER}'@'${host_scope}';
 "
     fi
@@ -407,10 +418,17 @@ configure_native_my_cnf() {
     if [[ "${OS_TYPE}" != "linux" ]]; then
         return
     fi
-    local cnf_file="/etc/my.cnf"
+    local cnf_file=""
     if [[ -d /etc/mysql/mysql.conf.d ]]; then
         cnf_file="/etc/mysql/mysql.conf.d/z99-wallfacer-mysql84.cnf"
     elif [[ -d /etc/my.cnf.d ]]; then
+        cnf_file="/etc/my.cnf.d/z99-wallfacer-mysql84.cnf"
+    else
+        # 避免直接覆盖 /etc/my.cnf（防止丢失 datadir、socket、log-error=/var/log/mysqld.log 等关键配置）
+        mkdir -p /etc/my.cnf.d
+        if [[ -f /etc/my.cnf ]] && ! grep -qE '^[[:space:]]*!includedir[[:space:]]+/etc/my\.cnf\.d' /etc/my.cnf; then
+            printf '\n!includedir /etc/my.cnf.d\n' >> /etc/my.cnf
+        fi
         cnf_file="/etc/my.cnf.d/z99-wallfacer-mysql84.cnf"
     fi
 
@@ -471,6 +489,10 @@ deploy_mysql_native() {
 
     # 执行原生 MySQL 8.4 账号密码初始化与建库
     info "正在配置 MySQL 8.4 账号密码与数据库权限..."
+    local esc_root_pwd esc_app_pwd
+    esc_root_pwd="$(sql_escape "${MYSQL_ROOT_PASSWORD}")"
+    esc_app_pwd="$(sql_escape "${MYSQL_APP_PASSWORD}")"
+
     local mysql_cmd=()
     if mysql -uroot -p"${MYSQL_ROOT_PASSWORD}" -e "SELECT 1;" >/dev/null 2>&1; then
         mysql_cmd=(mysql -uroot -p"${MYSQL_ROOT_PASSWORD}")
@@ -482,7 +504,7 @@ deploy_mysql_native() {
         if [[ -n "${temp_pwd}" ]]; then
             info "已从 /var/log/mysqld.log 提取初始临时密码，正在修改为正式密码..."
             mysql --connect-expired-password -uroot -p"${temp_pwd}" \
-                -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '${MYSQL_ROOT_PASSWORD}';"
+                -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '${esc_root_pwd}';"
             mysql_cmd=(mysql -uroot -p"${MYSQL_ROOT_PASSWORD}")
         fi
     fi
@@ -492,33 +514,33 @@ deploy_mysql_native() {
     fi
 
     local sql_setup="
-ALTER USER 'root'@'localhost' IDENTIFIED BY '${MYSQL_ROOT_PASSWORD}';
-CREATE USER IF NOT EXISTS 'root'@'127.0.0.1' IDENTIFIED BY '${MYSQL_ROOT_PASSWORD}';
-ALTER USER 'root'@'127.0.0.1' IDENTIFIED BY '${MYSQL_ROOT_PASSWORD}';
+ALTER USER 'root'@'localhost' IDENTIFIED BY '${esc_root_pwd}';
+CREATE USER IF NOT EXISTS 'root'@'127.0.0.1' IDENTIFIED BY '${esc_root_pwd}';
+ALTER USER 'root'@'127.0.0.1' IDENTIFIED BY '${esc_root_pwd}';
 GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION;
 CREATE DATABASE IF NOT EXISTS \`${MYSQL_DATABASE}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 "
     if [[ "${ALLOW_REMOTE}" == "true" ]]; then
         sql_setup+="
-CREATE USER IF NOT EXISTS 'root'@'%' IDENTIFIED BY '${MYSQL_ROOT_PASSWORD}';
-ALTER USER 'root'@'%' IDENTIFIED BY '${MYSQL_ROOT_PASSWORD}';
+CREATE USER IF NOT EXISTS 'root'@'%' IDENTIFIED BY '${esc_root_pwd}';
+ALTER USER 'root'@'%' IDENTIFIED BY '${esc_root_pwd}';
 GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' WITH GRANT OPTION;
 "
     fi
 
     if [[ "${MYSQL_APP_USER}" != "root" ]]; then
         sql_setup+="
-CREATE USER IF NOT EXISTS '${MYSQL_APP_USER}'@'localhost' IDENTIFIED BY '${MYSQL_APP_PASSWORD}';
-ALTER USER '${MYSQL_APP_USER}'@'localhost' IDENTIFIED BY '${MYSQL_APP_PASSWORD}';
+CREATE USER IF NOT EXISTS '${MYSQL_APP_USER}'@'localhost' IDENTIFIED BY '${esc_app_pwd}';
+ALTER USER '${MYSQL_APP_USER}'@'localhost' IDENTIFIED BY '${esc_app_pwd}';
 GRANT ALL PRIVILEGES ON \`${MYSQL_DATABASE}\`.* TO '${MYSQL_APP_USER}'@'localhost';
-CREATE USER IF NOT EXISTS '${MYSQL_APP_USER}'@'127.0.0.1' IDENTIFIED BY '${MYSQL_APP_PASSWORD}';
-ALTER USER '${MYSQL_APP_USER}'@'127.0.0.1' IDENTIFIED BY '${MYSQL_APP_PASSWORD}';
+CREATE USER IF NOT EXISTS '${MYSQL_APP_USER}'@'127.0.0.1' IDENTIFIED BY '${esc_app_pwd}';
+ALTER USER '${MYSQL_APP_USER}'@'127.0.0.1' IDENTIFIED BY '${esc_app_pwd}';
 GRANT ALL PRIVILEGES ON \`${MYSQL_DATABASE}\`.* TO '${MYSQL_APP_USER}'@'127.0.0.1';
 "
         if [[ "${ALLOW_REMOTE}" == "true" ]]; then
             sql_setup+="
-CREATE USER IF NOT EXISTS '${MYSQL_APP_USER}'@'%' IDENTIFIED BY '${MYSQL_APP_PASSWORD}';
-ALTER USER '${MYSQL_APP_USER}'@'%' IDENTIFIED BY '${MYSQL_APP_PASSWORD}';
+CREATE USER IF NOT EXISTS '${MYSQL_APP_USER}'@'%' IDENTIFIED BY '${esc_app_pwd}';
+ALTER USER '${MYSQL_APP_USER}'@'%' IDENTIFIED BY '${esc_app_pwd}';
 GRANT ALL PRIVILEGES ON \`${MYSQL_DATABASE}\`.* TO '${MYSQL_APP_USER}'@'%';
 "
         fi
@@ -542,41 +564,57 @@ update_yaml_mysql_section() {
     if [[ ! -f "${file}" ]]; then
         return
     fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        warn "未检测到 python3，跳过自动回写配置文件: ${file}（请手动更新 MySQL 连接参数）"
+        return
+    fi
     local connect_host="${MYSQL_BIND_HOST}"
     if [[ "${connect_host}" == "0.0.0.0" ]]; then
         connect_host="127.0.0.1"
     fi
 
-    python3 - "${file}" "${connect_host}" "${MYSQL_PORT}" "${MYSQL_APP_USER}" "${MYSQL_APP_PASSWORD}" "${MYSQL_DATABASE}" <<'PYEOF' 2>/dev/null || true
+    if python3 - "${file}" "${connect_host}" "${MYSQL_PORT}" "${MYSQL_APP_USER}" "${MYSQL_APP_PASSWORD}" "${MYSQL_DATABASE}" <<'PYEOF'
 import re, sys
 path, host, port, user, pwd, db = sys.argv[1:7]
 with open(path, 'r', encoding='utf-8') as f:
     content = f.read()
+
+def yaml_quote(val):
+    return '"' + val.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 def replace_in_mysql(text):
     lines = text.splitlines(True)
     in_mysql = False
     out = []
     for line in lines:
-        if re.match(r'^mysql:\s*$', line):
+        if re.match(r'^mysql:\s*(#.*)?$', line):
             in_mysql = True
             out.append(line)
             continue
         if in_mysql and re.match(r'^[a-zA-Z0-9_]+:\s*', line):
             in_mysql = False
         if in_mysql:
-            line = re.sub(r'^(\s*host:\s*).*$', f'\\g<1>"{host}"', line)
-            line = re.sub(r'^(\s*port:\s*).*$', f'\\g<1>{port}', line)
-            line = re.sub(r'^(\s*user:\s*).*$', f'\\g<1>"{user}"', line)
-            line = re.sub(r'^(\s*password:\s*).*$', f'\\g<1>"{pwd}"', line)
-            line = re.sub(r'^(\s*database:\s*).*$', f'\\g<1>"{db}"', line)
+            line = re.sub(r'^(\s*host:\s*).*$', lambda m: m.group(1) + yaml_quote(host), line)
+            line = re.sub(r'^(\s*port:\s*).*$', lambda m: m.group(1) + str(port), line)
+            line = re.sub(r'^(\s*user:\s*).*$', lambda m: m.group(1) + yaml_quote(user), line)
+            line = re.sub(r'^(\s*password:\s*).*$', lambda m: m.group(1) + yaml_quote(pwd), line)
+            line = re.sub(r'^(\s*database:\s*).*$', lambda m: m.group(1) + yaml_quote(db), line)
         out.append(line)
     return ''.join(out)
 
 with open(path, 'w', encoding='utf-8') as f:
     f.write(replace_in_mysql(content))
 PYEOF
-    success "已自动同步 MySQL 8.4 账号密码至配置文件: ${file}"
+    then
+        success "已自动同步 MySQL 8.4 账号密码至配置文件: ${file}"
+    else
+        warn "同步 MySQL 8.4 账号密码至配置文件失败: ${file}"
+    fi
+}
+
+shell_single_quote() {
+    local s="$1"
+    printf "'%s'" "${s//\'/\'\\\'\'}"
 }
 
 save_and_print_credentials() {
@@ -588,15 +626,15 @@ save_and_print_credentials() {
     cat > "${CREDENTIAL_FILE}" <<EOF
 # MySQL 8.4 LTS 自动部署凭据记录
 # 生成时间: $(date '+%Y-%m-%d %H:%M:%S')
-DEPLOY_MODE="${ACTIVE_MODE}"
+DEPLOY_MODE=$(shell_single_quote "${ACTIVE_MODE}")
 MYSQL_VERSION="8.4 LTS"
-MYSQL_HOST="${connect_host}"
-MYSQL_PORT="${MYSQL_PORT}"
-MYSQL_DATABASE="${MYSQL_DATABASE}"
-MYSQL_ROOT_USER="${MYSQL_ROOT_USER}"
-MYSQL_ROOT_PASSWORD='${MYSQL_ROOT_PASSWORD}'
-MYSQL_APP_USER="${MYSQL_APP_USER}"
-MYSQL_APP_PASSWORD='${MYSQL_APP_PASSWORD}'
+MYSQL_HOST=$(shell_single_quote "${connect_host}")
+MYSQL_PORT=$(shell_single_quote "${MYSQL_PORT}")
+MYSQL_DATABASE=$(shell_single_quote "${MYSQL_DATABASE}")
+MYSQL_ROOT_USER=$(shell_single_quote "${MYSQL_ROOT_USER}")
+MYSQL_ROOT_PASSWORD=$(shell_single_quote "${MYSQL_ROOT_PASSWORD}")
+MYSQL_APP_USER=$(shell_single_quote "${MYSQL_APP_USER}")
+MYSQL_APP_PASSWORD=$(shell_single_quote "${MYSQL_APP_PASSWORD}")
 EOF
     chmod 600 "${CREDENTIAL_FILE}"
 
@@ -664,20 +702,27 @@ case "${COMMAND}" in
         fi
         NEW_ROOT_PASS="${MYSQL_ROOT_PASSWORD}"
         NEW_APP_PASS="$(generate_strong_password)"
+        ESC_NEW_APP_PASS="$(sql_escape "${NEW_APP_PASS}")"
         MYSQL_APP_PASSWORD="${NEW_APP_PASS}"
+        if [[ "${MYSQL_APP_USER}" == "root" ]]; then
+            MYSQL_ROOT_PASSWORD="${NEW_APP_PASS}"
+        fi
+        MYSQL_BIND_HOST="${MYSQL_HOST:-${MYSQL_BIND_HOST}}"
         ACTIVE_MODE="${DEPLOY_MODE:-docker}"
 
         if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${CONTAINER_NAME}$"; then
             docker exec -i "${CONTAINER_NAME}" mysql -uroot -p"${NEW_ROOT_PASS}" -e "
-                ALTER USER '${MYSQL_APP_USER}'@'localhost' IDENTIFIED BY '${NEW_APP_PASS}';
-                ALTER USER '${MYSQL_APP_USER}'@'%' IDENTIFIED BY '${NEW_APP_PASS}';
+                ALTER USER IF EXISTS '${MYSQL_APP_USER}'@'localhost' IDENTIFIED BY '${ESC_NEW_APP_PASS}';
+                ALTER USER IF EXISTS '${MYSQL_APP_USER}'@'127.0.0.1' IDENTIFIED BY '${ESC_NEW_APP_PASS}';
+                ALTER USER IF EXISTS '${MYSQL_APP_USER}'@'%' IDENTIFIED BY '${ESC_NEW_APP_PASS}';
                 FLUSH PRIVILEGES;
             "
             ACTIVE_MODE="docker"
         else
             mysql -uroot -p"${NEW_ROOT_PASS}" -e "
-                ALTER USER '${MYSQL_APP_USER}'@'localhost' IDENTIFIED BY '${NEW_APP_PASS}';
-                ALTER USER '${MYSQL_APP_USER}'@'127.0.0.1' IDENTIFIED BY '${NEW_APP_PASS}';
+                ALTER USER IF EXISTS '${MYSQL_APP_USER}'@'localhost' IDENTIFIED BY '${ESC_NEW_APP_PASS}';
+                ALTER USER IF EXISTS '${MYSQL_APP_USER}'@'127.0.0.1' IDENTIFIED BY '${ESC_NEW_APP_PASS}';
+                ALTER USER IF EXISTS '${MYSQL_APP_USER}'@'%' IDENTIFIED BY '${ESC_NEW_APP_PASS}';
                 FLUSH PRIVILEGES;
             "
             ACTIVE_MODE="native"

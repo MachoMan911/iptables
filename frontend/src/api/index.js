@@ -5,6 +5,13 @@ const API_BASE =
 
 export const TOKEN_KEY = "ipt_fwd_jwt_token";
 export const USER_KEY = "ipt_fwd_username";
+export const SESSION_TIMEOUT_KEY = "ipt_fwd_session_timeout_min";
+
+let globalUnauthorizedHandler = null;
+
+export function setUnauthorizedHandler(fn) {
+  globalUnauthorizedHandler = fn;
+}
 
 export function getToken() {
   return sessionStorage.getItem(TOKEN_KEY);
@@ -13,8 +20,10 @@ export function getToken() {
 export function clearAuthStorage() {
   sessionStorage.removeItem(TOKEN_KEY);
   sessionStorage.removeItem(USER_KEY);
+  sessionStorage.removeItem(SESSION_TIMEOUT_KEY);
   localStorage.removeItem(TOKEN_KEY);
   localStorage.removeItem(USER_KEY);
+  localStorage.removeItem(SESSION_TIMEOUT_KEY);
 }
 
 export async function apiRequest(path, options = {}, onUnauthorized = null) {
@@ -28,7 +37,8 @@ export async function apiRequest(path, options = {}, onUnauthorized = null) {
   if (resp.status === 401) {
     if (path !== "/api/auth/login") {
       clearAuthStorage();
-      if (onUnauthorized) onUnauthorized();
+      const handler = onUnauthorized || globalUnauthorizedHandler;
+      if (handler) handler();
       throw new Error(data.detail || "未登录或会话已过期，请重新登录");
     }
     throw new Error(data.detail || "用户名或密码错误");
@@ -38,4 +48,3 @@ export async function apiRequest(path, options = {}, onUnauthorized = null) {
   }
   return data;
 }
-

@@ -10,7 +10,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-var validDBNameRegex = regexp.MustCompile(`^[a-zA-Z0-9_$-]{1,64}$`)
+var (
+	validDBNameRegex  = regexp.MustCompile(`^[a-zA-Z0-9_$-]{1,64}$`)
+	validCharsetRegex = regexp.MustCompile(`^[a-zA-Z0-9_]{1,32}$`)
+)
 
 type ServerConfig struct {
 	Host           string `yaml:"host" json:"host"`
@@ -89,9 +92,38 @@ var Global = &AppConfig{
 	},
 }
 
+type ConfigSnapshot struct {
+	ConfigPath string
+	Server     ServerConfig
+	MySQL      MySQLConfig
+	Auth       AuthConfig
+	DnsWatcher DnsWatcherConfig
+	Iptables   IptablesConfig
+}
+
+func Snapshot() ConfigSnapshot {
+	Global.mu.RLock()
+	defer Global.mu.RUnlock()
+	return ConfigSnapshot{
+		ConfigPath: Global.ConfigPath,
+		Server:     Global.Server,
+		MySQL:      Global.MySQL,
+		Auth:       Global.Auth,
+		DnsWatcher: Global.DnsWatcher,
+		Iptables:   Global.Iptables,
+	}
+}
+
 func ValidateDatabaseName(dbName string) error {
 	if !validDBNameRegex.MatchString(dbName) {
 		return fmt.Errorf("自定义数据库名 [%s] 格式不合法（仅允许字母、数字、下划线、中划线，长度 1~64 位）", dbName)
+	}
+	return nil
+}
+
+func ValidateCharset(charset string) error {
+	if !validCharsetRegex.MatchString(charset) {
+		return fmt.Errorf("数据库字符集 [%s] 格式不合法", charset)
 	}
 	return nil
 }
@@ -104,7 +136,11 @@ func Load(path string) error {
 		Global.ConfigPath = path
 	}
 	if data, err := os.ReadFile(Global.ConfigPath); err == nil {
-		_ = yaml.Unmarshal(data, Global)
+		if err := yaml.Unmarshal(data, Global); err != nil {
+			return fmt.Errorf("解析配置文件 [%s] 失败: %w", Global.ConfigPath, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("读取配置文件 [%s] 失败: %w", Global.ConfigPath, err)
 	}
 
 	// 支持环境变量覆盖
@@ -135,6 +171,21 @@ func Load(path string) error {
 	}
 	if Global.MySQL.Charset == "" {
 		Global.MySQL.Charset = "utf8mb4"
+	}
+	if Global.Server.JWTExpireHours <= 0 {
+		Global.Server.JWTExpireHours = 24
+	}
+	if Global.Auth.MaxFailedAttempts <= 0 {
+		Global.Auth.MaxFailedAttempts = 5
+	}
+	if Global.Auth.LockoutMinutes <= 0 {
+		Global.Auth.LockoutMinutes = 15
+	}
+	if Global.Auth.SessionTimeoutMinutes <= 0 {
+		Global.Auth.SessionTimeoutMinutes = 30
+	}
+	if err := ValidateCharset(Global.MySQL.Charset); err != nil {
+		return err
 	}
 	return ValidateDatabaseName(Global.MySQL.Database)
 }

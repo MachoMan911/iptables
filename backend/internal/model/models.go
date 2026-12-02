@@ -14,6 +14,34 @@ type User struct {
 	UpdatedAt         time.Time  `json:"updated_at"`
 }
 
+// UserProfile 对外返回的安全用户信息（不包含密码哈希）
+type UserProfile struct {
+	ID                int        `json:"id"`
+	Username          string     `json:"username"`
+	FailedAttempts    int        `json:"failed_attempts"`
+	LockedUntil       *time.Time `json:"locked_until"`
+	PasswordChangedAt time.Time  `json:"password_changed_at"`
+	LastLoginAt       *time.Time `json:"last_login_at"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+func (u *User) ToProfile() *UserProfile {
+	if u == nil {
+		return nil
+	}
+	return &UserProfile{
+		ID:                u.ID,
+		Username:          u.Username,
+		FailedAttempts:    u.FailedAttempts,
+		LockedUntil:       u.LockedUntil,
+		PasswordChangedAt: u.PasswordChangedAt,
+		LastLoginAt:       u.LastLoginAt,
+		CreatedAt:         u.CreatedAt,
+		UpdatedAt:         u.UpdatedAt,
+	}
+}
+
 type ForwardRule struct {
 	ID            int        `json:"id"`
 	Name          string     `json:"name"`

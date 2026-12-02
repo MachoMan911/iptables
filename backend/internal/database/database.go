@@ -85,8 +85,12 @@ func (s *Store) ReconnectWithNewConfig(newCfg config.MySQLConfig) error {
 }
 
 func (s *Store) initLocked() error {
-	cfg := config.Global.MySQL
+	snap := config.Snapshot()
+	cfg := snap.MySQL
 	if err := config.ValidateDatabaseName(cfg.Database); err != nil {
+		return err
+	}
+	if err := config.ValidateCharset(cfg.Charset); err != nil {
 		return err
 	}
 
@@ -112,29 +116,31 @@ func (s *Store) initLocked() error {
 		conn.SetMaxIdleConns(10)
 		conn.SetConnMaxLifetime(time.Hour)
 		if err := conn.Ping(); err == nil {
-			s.db = conn
-			s.isMySQL = true
-			s.activeMode = fmt.Sprintf("MySQL (%s:%d/%s)", cfg.Host, cfg.Port, cfg.Database)
-			if err := s.migrateMySQLTables(); err != nil {
-				log.Printf("MySQL 表结构初始化失败: %v", err)
-				return err
+			if err := migrateMySQLTablesOn(conn, snap.Auth); err != nil {
+				log.Printf("MySQL 表结构初始化失败，将回退至本地存储: %v", err)
+				_ = conn.Close()
+			} else {
+				s.db = conn
+				s.isMySQL = true
+				s.activeMode = fmt.Sprintf("MySQL (%s:%d/%s)", cfg.Host, cfg.Port, cfg.Database)
+				log.Printf("已成功连接 MySQL 自定义数据库 [%s] 并完成表结构初始化", cfg.Database)
+				return nil
 			}
-			log.Printf("已成功连接 MySQL 自定义数据库 [%s] 并完成表结构初始化", cfg.Database)
-			return nil
 		} else {
 			log.Printf("连接自定义数据库 [%s] 失败: %v", cfg.Database, err)
 			_ = conn.Close()
 		}
 	}
 
-	// 3. 若本地未启动 MySQL，回退至本地持久化存储以保证本地预览可用
+	// 3. 若本地未启动 MySQL 或初始化失败，回退至本地持久化存储以保证可用
+	s.db = nil
 	s.isMySQL = false
 	s.activeMode = fmt.Sprintf("本地预览模式 (自定义库名: %s，待 MySQL %s:%d 就绪后自动接入)", cfg.Database, cfg.Host, cfg.Port)
-	s.loadFallbackLocked()
+	s.loadFallbackLocked(snap)
 	return nil
 }
 
-func (s *Store) migrateMySQLTables() error {
+func migrateMySQLTablesOn(db *sql.DB, authCfg config.AuthConfig) error {
 	tableSQLs := []string{
 		`CREATE TABLE IF NOT EXISTS users (
 			id INT AUTO_INCREMENT PRIMARY KEY,
@@ -183,27 +189,38 @@ func (s *Store) migrateMySQLTables() error {
 	}
 
 	for _, q := range tableSQLs {
-		if _, err := s.db.Exec(q); err != nil {
+		if _, err := db.Exec(q); err != nil {
 			return err
 		}
 	}
 
 	var count int
-	if err := s.db.QueryRow("SELECT COUNT(*) FROM users").Scan(&count); err == nil && count == 0 {
-		hash := auth.HashPassword(config.Global.Auth.InitialAdminPassword, "")
-		_, _ = s.db.Exec(
+	if err := db.QueryRow("SELECT COUNT(*) FROM users").Scan(&count); err != nil {
+		return err
+	}
+	if count == 0 {
+		hash := auth.HashPassword(authCfg.InitialAdminPassword, "")
+		if _, err := db.Exec(
 			"INSERT INTO users (username, password_hash, failed_attempts) VALUES (?, ?, 0)",
-			config.Global.Auth.InitialAdminUser, hash,
-		)
+			authCfg.InitialAdminUser, hash,
+		); err != nil {
+			return err
+		}
 	}
 	// 重启程序自动清零所有账号的登录失败计数与锁定状态
-	_, _ = s.db.Exec("UPDATE users SET failed_attempts = 0, locked_until = NULL")
+	_, _ = db.Exec("UPDATE users SET failed_attempts = 0, locked_until = NULL")
 	return nil
 }
 
-func (s *Store) loadFallbackLocked() {
-	if config.Global.ConfigPath != "" {
-		dir := filepath.Dir(config.Global.ConfigPath)
+func (s *Store) loadFallbackLocked(snap config.ConfigSnapshot) {
+	s.memUsers = nil
+	s.memRules = nil
+	s.memLogs = nil
+	s.nextRuleID = 1
+	s.nextLogID = 1
+	s.fallbackPath = "local_store.json"
+	if snap.ConfigPath != "" {
+		dir := filepath.Dir(snap.ConfigPath)
 		if dir != "" && dir != "." {
 			s.fallbackPath = filepath.Join(dir, "local_store.json")
 		}
@@ -225,7 +242,7 @@ func (s *Store) loadFallbackLocked() {
 	needSave := false
 	for _, u := range s.memUsers {
 		if u.PasswordHash == "" {
-			u.PasswordHash = auth.HashPassword(config.Global.Auth.InitialAdminPassword, "")
+			u.PasswordHash = auth.HashPassword(snap.Auth.InitialAdminPassword, "")
 			needSave = true
 		}
 		// 重启程序自动清零登录失败锁定状态
@@ -240,8 +257,8 @@ func (s *Store) loadFallbackLocked() {
 		s.memUsers = []*model.User{
 			{
 				ID:                1,
-				Username:          config.Global.Auth.InitialAdminUser,
-				PasswordHash:      auth.HashPassword(config.Global.Auth.InitialAdminPassword, ""),
+				Username:          snap.Auth.InitialAdminUser,
+				PasswordHash:      auth.HashPassword(snap.Auth.InitialAdminPassword, ""),
 				FailedAttempts:    0,
 				PasswordChangedAt: now,
 				CreatedAt:         now,
@@ -257,11 +274,19 @@ func (s *Store) loadFallbackLocked() {
 
 // TestConnection 重新加载 config.yaml 并测试数据库连接是否正常（不在前端暴露数据库名称或连接串信息）
 func (s *Store) TestConnection() (bool, int64, string) {
-	_ = config.Load(config.Global.ConfigPath)
-	cfg := config.Global.MySQL
+	snapBefore := config.Snapshot()
+	if err := config.Load(snapBefore.ConfigPath); err != nil {
+		log.Printf("测试数据库连接时加载配置失败: %v", err)
+		return false, 0, "配置文件格式或数据库名不合法，请检查 config.yaml"
+	}
+	snap := config.Snapshot()
+	cfg := snap.MySQL
 	start := time.Now()
 	if err := config.ValidateDatabaseName(cfg.Database); err != nil {
 		return false, 0, "配置文件中的数据库名格式不合法"
+	}
+	if err := config.ValidateCharset(cfg.Charset); err != nil {
+		return false, 0, "配置文件中的字符集格式不合法"
 	}
 
 	rootDSN := buildMySQLDSN(cfg, "", 3*time.Second)
@@ -284,7 +309,15 @@ func (s *Store) TestConnection() (bool, int64, string) {
 	if err := conn.Ping(); err != nil {
 		_ = conn.Close()
 		log.Printf("测试数据库连接未通过: %v", err)
+		if s.IsMySQLConnected() {
+			return false, time.Since(start).Milliseconds(), "数据库连接测试未通过：无法连接至配置文件指定的 MySQL 服务（当前继续保持原有 MySQL 连接）"
+		}
 		return false, time.Since(start).Milliseconds(), "数据库连接测试未通过：无法连接至配置文件指定的 MySQL 服务（当前使用本地存储回退）"
+	}
+	if err := migrateMySQLTablesOn(conn, snap.Auth); err != nil {
+		_ = conn.Close()
+		log.Printf("测试数据库连接时表结构初始化失败: %v", err)
+		return false, time.Since(start).Milliseconds(), "已连通 MySQL 服务，但表结构初始化或权限校验失败，请检查数据库账号权限"
 	}
 	latency := time.Since(start).Milliseconds()
 
@@ -298,7 +331,6 @@ func (s *Store) TestConnection() (bool, int64, string) {
 	s.db = conn
 	s.isMySQL = true
 	s.activeMode = fmt.Sprintf("MySQL (%s:%d/%s)", cfg.Host, cfg.Port, cfg.Database)
-	_ = s.migrateMySQLTables()
 	s.mu.Unlock()
 
 	return true, latency, fmt.Sprintf("数据库连接测试成功 (响应耗时 %d ms)", latency)
@@ -387,7 +419,88 @@ func (s *Store) UpdateUser(u *model.User) error {
 	return errors.New("用户不存在")
 }
 
+// RecordLoginFailure 串行记录登录失败次数并在达到阈值时锁定账号，防止并发爆破绕过锁定
+func (s *Store) RecordLoginFailure(userID int, maxAttempts int, lockMinutes int) (locked bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if maxAttempts <= 0 {
+		maxAttempts = 5
+	}
+	if lockMinutes <= 0 {
+		lockMinutes = 15
+	}
+	now := time.Now()
+
+	if s.isMySQL {
+		var failed int
+		if err := s.db.QueryRow("SELECT failed_attempts FROM users WHERE id = ? LIMIT 1", userID).Scan(&failed); err != nil {
+			return false, err
+		}
+		failed++
+		if failed >= maxAttempts {
+			lockUntil := now.Add(time.Duration(lockMinutes) * time.Minute)
+			_, err := s.db.Exec(
+				"UPDATE users SET failed_attempts = 0, locked_until = ?, updated_at = ? WHERE id = ?",
+				lockUntil, now, userID,
+			)
+			return true, err
+		}
+		_, err := s.db.Exec(
+			"UPDATE users SET failed_attempts = ?, updated_at = ? WHERE id = ?",
+			failed, now, userID,
+		)
+		return false, err
+	}
+
+	for _, existing := range s.memUsers {
+		if existing.ID == userID {
+			existing.FailedAttempts++
+			existing.UpdatedAt = now
+			if existing.FailedAttempts >= maxAttempts {
+				lockUntil := now.Add(time.Duration(lockMinutes) * time.Minute)
+				existing.LockedUntil = &lockUntil
+				existing.FailedAttempts = 0
+				s.saveFallbackLocked()
+				return true, nil
+			}
+			s.saveFallbackLocked()
+			return false, nil
+		}
+	}
+	return false, errors.New("用户不存在")
+}
+
 // ==================== 转发规则操作 ====================
+
+func scanRuleRow(scanner interface{ Scan(dest ...interface{}) error }) (*model.ForwardRule, error) {
+	r := &model.ForwardRule{}
+	var resolvedIP, snatIP, lastErr sql.NullString
+	var lastChecked, lastChanged sql.NullTime
+	if err := scanner.Scan(
+		&r.ID, &r.Name, &r.Protocol, &r.ListenPort, &r.TargetHost, &r.TargetPort, &r.IsDomain,
+		&resolvedIP, &snatIP, &r.UpBytes, &r.DownBytes, &r.Enabled, &lastChecked, &lastChanged, &lastErr, &r.CreatedAt, &r.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	if resolvedIP.Valid {
+		r.ResolvedIP = &resolvedIP.String
+	}
+	if snatIP.Valid {
+		r.SnatIP = &snatIP.String
+	}
+	if lastChecked.Valid {
+		r.LastCheckedAt = &lastChecked.Time
+	}
+	if lastChanged.Valid {
+		r.LastChangedAt = &lastChanged.Time
+	}
+	if lastErr.Valid {
+		r.LastError = &lastErr.String
+	}
+	r.TotalBytes = r.UpBytes + r.DownBytes
+	return r, nil
+}
 
 func (s *Store) ListRules() ([]*model.ForwardRule, error) {
 	s.mu.RLock()
@@ -405,32 +518,14 @@ func (s *Store) ListRules() ([]*model.ForwardRule, error) {
 		defer rows.Close()
 		var list []*model.ForwardRule
 		for rows.Next() {
-			r := &model.ForwardRule{}
-			var resolvedIP, snatIP, lastErr sql.NullString
-			var lastChecked, lastChanged sql.NullTime
-			if err := rows.Scan(
-				&r.ID, &r.Name, &r.Protocol, &r.ListenPort, &r.TargetHost, &r.TargetPort, &r.IsDomain,
-				&resolvedIP, &snatIP, &r.UpBytes, &r.DownBytes, &r.Enabled, &lastChecked, &lastChanged, &lastErr, &r.CreatedAt, &r.UpdatedAt,
-			); err != nil {
+			r, err := scanRuleRow(rows)
+			if err != nil {
 				return nil, err
 			}
-			if resolvedIP.Valid {
-				r.ResolvedIP = &resolvedIP.String
-			}
-			if snatIP.Valid {
-				r.SnatIP = &snatIP.String
-			}
-			if lastChecked.Valid {
-				r.LastCheckedAt = &lastChecked.Time
-			}
-			if lastChanged.Valid {
-				r.LastChangedAt = &lastChanged.Time
-			}
-			if lastErr.Valid {
-				r.LastError = &lastErr.String
-			}
-			r.TotalBytes = r.UpBytes + r.DownBytes
 			list = append(list, r)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
 		}
 		return list, nil
 	}
@@ -445,13 +540,30 @@ func (s *Store) ListRules() ([]*model.ForwardRule, error) {
 }
 
 func (s *Store) GetRule(id int) (*model.ForwardRule, error) {
-	rules, err := s.ListRules()
-	if err != nil {
-		return nil, err
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.isMySQL {
+		row := s.db.QueryRow(
+			`SELECT id, name, protocol, listen_port, target_host, target_port, is_domain,
+			 resolved_ip, snat_ip, up_bytes, down_bytes, enabled, last_checked_at, last_changed_at, last_error, created_at, updated_at
+			 FROM forward_rules WHERE id = ? LIMIT 1`, id,
+		)
+		r, err := scanRuleRow(row)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, errors.New("规则不存在")
+			}
+			return nil, err
+		}
+		return r, nil
 	}
-	for _, r := range rules {
+
+	for _, r := range s.memRules {
 		if r.ID == id {
-			return r, nil
+			cp := *r
+			cp.TotalBytes = cp.UpBytes + cp.DownBytes
+			return &cp, nil
 		}
 	}
 	return nil, errors.New("规则不存在")
@@ -489,6 +601,7 @@ func (s *Store) CreateRule(r *model.ForwardRule) (*model.ForwardRule, error) {
 	return r, nil
 }
 
+// UpdateRule 更新规则配置字段，不覆盖并发累加的 up_bytes/down_bytes
 func (s *Store) UpdateRule(r *model.ForwardRule) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -498,10 +611,10 @@ func (s *Store) UpdateRule(r *model.ForwardRule) error {
 		_, err := s.db.Exec(
 			`UPDATE forward_rules SET
 			 name=?, protocol=?, listen_port=?, target_host=?, target_port=?, is_domain=?,
-			 resolved_ip=?, snat_ip=?, up_bytes=?, down_bytes=?, enabled=?, last_checked_at=?, last_changed_at=?, last_error=?, updated_at=?
+			 resolved_ip=?, snat_ip=?, enabled=?, last_checked_at=?, last_changed_at=?, last_error=?, updated_at=?
 			 WHERE id=?`,
 			r.Name, r.Protocol, r.ListenPort, r.TargetHost, r.TargetPort, r.IsDomain,
-			r.ResolvedIP, r.SnatIP, r.UpBytes, r.DownBytes, r.Enabled, r.LastCheckedAt, r.LastChangedAt, r.LastError, r.UpdatedAt, r.ID,
+			r.ResolvedIP, r.SnatIP, r.Enabled, r.LastCheckedAt, r.LastChangedAt, r.LastError, r.UpdatedAt, r.ID,
 		)
 		return err
 	}
@@ -509,7 +622,104 @@ func (s *Store) UpdateRule(r *model.ForwardRule) error {
 	for i, existing := range s.memRules {
 		if existing.ID == r.ID {
 			cp := *r
+			cp.UpBytes = existing.UpBytes
+			cp.DownBytes = existing.DownBytes
+			cp.TotalBytes = cp.UpBytes + cp.DownBytes
 			s.memRules[i] = &cp
+			r.UpBytes = cp.UpBytes
+			r.DownBytes = cp.DownBytes
+			r.TotalBytes = cp.TotalBytes
+			s.saveFallbackLocked()
+			return nil
+		}
+	}
+	return errors.New("规则不存在")
+}
+
+// UpdateRuleDNS 仅更新域名解析相关字段，避免覆盖并发统计的流量或配置修改
+func (s *Store) UpdateRuleDNS(id int, resolvedIP *string, lastChecked *time.Time, lastChanged *time.Time, lastError *string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now()
+	if s.isMySQL {
+		if lastChanged != nil {
+			_, err := s.db.Exec(
+				`UPDATE forward_rules SET resolved_ip=?, last_checked_at=?, last_changed_at=?, last_error=?, updated_at=? WHERE id=?`,
+				resolvedIP, lastChecked, lastChanged, lastError, now, id,
+			)
+			return err
+		}
+		_, err := s.db.Exec(
+			`UPDATE forward_rules SET resolved_ip=?, last_checked_at=?, last_error=?, updated_at=? WHERE id=?`,
+			resolvedIP, lastChecked, lastError, now, id,
+		)
+		return err
+	}
+
+	for _, existing := range s.memRules {
+		if existing.ID == id {
+			existing.ResolvedIP = resolvedIP
+			existing.LastCheckedAt = lastChecked
+			if lastChanged != nil {
+				existing.LastChangedAt = lastChanged
+			}
+			existing.LastError = lastError
+			existing.UpdatedAt = now
+			s.saveFallbackLocked()
+			return nil
+		}
+	}
+	return errors.New("规则不存在")
+}
+
+// ToggleRule 原子切换规则启停状态（并可更新解析结果），不影响累计流量
+func (s *Store) ToggleRule(id int, enabled bool, resolvedIP *string, lastError *string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now()
+	if s.isMySQL {
+		_, err := s.db.Exec(
+			`UPDATE forward_rules SET enabled=?, resolved_ip=?, last_error=?, updated_at=? WHERE id=?`,
+			enabled, resolvedIP, lastError, now, id,
+		)
+		return err
+	}
+
+	for _, existing := range s.memRules {
+		if existing.ID == id {
+			existing.Enabled = enabled
+			existing.ResolvedIP = resolvedIP
+			existing.LastError = lastError
+			existing.UpdatedAt = now
+			s.saveFallbackLocked()
+			return nil
+		}
+	}
+	return errors.New("规则不存在")
+}
+
+// ResetRuleTraffic 原子清零指定规则的累计上下行流量
+func (s *Store) ResetRuleTraffic(id int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now()
+	if s.isMySQL {
+		_, err := s.db.Exec(
+			`UPDATE forward_rules SET up_bytes=0, down_bytes=0, updated_at=? WHERE id=?`,
+			now, id,
+		)
+		return err
+	}
+
+	for _, existing := range s.memRules {
+		if existing.ID == id {
+			existing.UpBytes = 0
+			existing.DownBytes = 0
+			existing.TotalBytes = 0
+			existing.UpdatedAt = now
 			s.saveFallbackLocked()
 			return nil
 		}
@@ -620,6 +830,9 @@ func (s *Store) ListDnsLogs(limit int) ([]*model.DnsChangeLog, error) {
 				l.OldIP = &oldIP.String
 			}
 			list = append(list, l)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
 		}
 		return list, nil
 	}

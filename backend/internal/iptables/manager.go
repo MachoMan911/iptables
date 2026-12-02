@@ -1,9 +1,11 @@
 package iptables
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -32,10 +34,15 @@ func IsIPv4Address(host string) bool {
 
 func ResolveHostIPv4(host string) (string, error) {
 	host = strings.TrimSpace(host)
+	if host == "" {
+		return "", fmt.Errorf("目标地址不能为空")
+	}
 	if IsIPv4Address(host) {
 		return host, nil
 	}
-	ips, err := net.LookupIP(host)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
 	if err != nil {
 		return "", fmt.Errorf("域名 %s 解析失败: %v", host, err)
 	}
@@ -110,9 +117,28 @@ func GetLocalSnatIP(targetIP string) string {
 
 // ==================== macOS / 跨平台原生 Goroutine 端口转发器 ====================
 
+// ruleRelayCounter 兼容 Go 1.18+（使用 int64 + atomic 函数而非 Go 1.19 的 atomic.Int64）
 type ruleRelayCounter struct {
-	upBytes   atomic.Int64
-	downBytes atomic.Int64
+	upBytes   int64
+	downBytes int64
+}
+
+func (c *ruleRelayCounter) addUp(n int64)   { atomic.AddInt64(&c.upBytes, n) }
+func (c *ruleRelayCounter) addDown(n int64) { atomic.AddInt64(&c.downBytes, n) }
+func (c *ruleRelayCounter) loadUp() int64   { return atomic.LoadInt64(&c.upBytes) }
+func (c *ruleRelayCounter) loadDown() int64 { return atomic.LoadInt64(&c.downBytes) }
+
+type countingWriter struct {
+	dst io.Writer
+	add func(int64)
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	if n > 0 {
+		w.add(int64(n))
+	}
+	return n, err
 }
 
 type activeListener struct {
@@ -130,17 +156,19 @@ type Manager struct {
 	isLinux          bool
 	isMacOS          bool
 	iptablesBin      string
+	configDryRun     bool
 	effectiveDryRun  bool
+	useNativeRelay   bool
 
 	ruleSpeeds        map[int][2]float64
 	lastChainCounters map[int][2]int64
 	lastSampleTime    time.Time
 	lastHostNetBytes  [2]int64
 	hasHostBaseline   bool
-	HostUpSpeed       float64
-	HostDownSpeed     float64
-	HostUpBytes       int64
-	HostDownBytes     int64
+	hostUpSpeed       float64
+	hostDownSpeed     float64
+	hostUpBytes       int64
+	hostDownBytes     int64
 
 	relayCounters map[int]*ruleRelayCounter
 	listeners     map[int]*activeListener
@@ -149,7 +177,24 @@ type Manager struct {
 var Mgr = NewManager()
 
 func NewManager() *Manager {
-	prefix := config.Global.Iptables.ChainPrefix
+	m := &Manager{
+		ruleSpeeds:        make(map[int][2]float64),
+		lastChainCounters: make(map[int][2]int64),
+		lastSampleTime:    time.Now(),
+		relayCounters:     make(map[int]*ruleRelayCounter),
+		listeners:         make(map[int]*activeListener),
+	}
+	m.ReloadConfig()
+	outB, inB := m.readHostNicBytes()
+	m.lastHostNetBytes = [2]int64{outB, inB}
+	m.hasHostBaseline = true
+	return m
+}
+
+// ReloadConfig 根据已加载的 config.yaml 刷新链前缀与运行模式（必须在 main() 调用 config.Load 之后调用）
+func (m *Manager) ReloadConfig() {
+	snap := config.Snapshot()
+	prefix := strings.TrimSpace(snap.Iptables.ChainPrefix)
 	if prefix == "" {
 		prefix = "IPT_FWD"
 	}
@@ -157,26 +202,22 @@ func NewManager() *Manager {
 	sysOS := runtime.GOOS
 	isLinux := sysOS == "linux"
 	isMac := sysOS == "darwin"
-	dryRun := config.Global.Iptables.DryRun || !isLinux || iptBin == "" || os.Geteuid() != 0
+	cfgDryRun := snap.Iptables.DryRun
+	effDryRun := cfgDryRun || !isLinux || iptBin == "" || os.Geteuid() != 0
+	// 仅在未显式配置 dry_run: true 且无法直接调用 Linux iptables 时启用原生转发器
+	nativeRelay := !cfgDryRun && effDryRun
 
-	m := &Manager{
-		preroutingChain:   prefix + "_PREROUTING",
-		postroutingChain:  prefix + "_POSTROUTING",
-		forwardChain:      prefix + "_FORWARD",
-		isLinux:           isLinux,
-		isMacOS:           isMac,
-		iptablesBin:       iptBin,
-		effectiveDryRun:   dryRun,
-		ruleSpeeds:        make(map[int][2]float64),
-		lastChainCounters: make(map[int][2]int64),
-		lastSampleTime:    time.Now(),
-		relayCounters:     make(map[int]*ruleRelayCounter),
-		listeners:         make(map[int]*activeListener),
-	}
-	outB, inB := m.readHostNicBytes()
-	m.lastHostNetBytes = [2]int64{outB, inB}
-	m.hasHostBaseline = true
-	return m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.preroutingChain = prefix + "_PREROUTING"
+	m.postroutingChain = prefix + "_POSTROUTING"
+	m.forwardChain = prefix + "_FORWARD"
+	m.isLinux = isLinux
+	m.isMacOS = isMac
+	m.iptablesBin = iptBin
+	m.configDryRun = cfgDryRun
+	m.effectiveDryRun = effDryRun
+	m.useNativeRelay = nativeRelay
 }
 
 func (m *Manager) runCmd(args ...string) (string, error) {
@@ -193,14 +234,15 @@ func (m *Manager) runCmd(args ...string) (string, error) {
 }
 
 func (m *Manager) EnsureIPForwardEnabled() bool {
-	if m.isLinux && !m.effectiveDryRun {
+	snap := config.Snapshot()
+	if m.isLinux && !m.effectiveDryRun && snap.Iptables.AutoEnableIPForward {
 		_ = os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0644)
 	}
 	return m.CheckIPForwardStatus()
 }
 
 func (m *Manager) CheckIPForwardStatus() bool {
-	if m.isLinux && !m.effectiveDryRun {
+	if m.isLinux {
 		if b, err := os.ReadFile("/proc/sys/net/ipv4/ip_forward"); err == nil {
 			return strings.TrimSpace(string(b)) == "1"
 		}
@@ -245,6 +287,8 @@ func (m *Manager) BuildRuleCommands(rule *model.ForwardRule, action string) [][]
 		snatIP = strings.TrimSpace(*rule.SnatIP)
 	}
 
+	listenPortStr := strconv.Itoa(rule.ListenPort)
+	targetPortStr := strconv.Itoa(rule.TargetPort)
 	commentBase := fmt.Sprintf("ipt_fwd_rule_%d", rule.ID)
 	commentUp := fmt.Sprintf("ipt_fwd_up_%d", rule.ID)
 	commentDown := fmt.Sprintf("ipt_fwd_down_%d", rule.ID)
@@ -254,29 +298,31 @@ func (m *Manager) BuildRuleCommands(rule *model.ForwardRule, action string) [][]
 		// 1. PREROUTING DNAT
 		cmds = append(cmds, []string{
 			"-t", "nat", action, m.preroutingChain,
-			"-p", proto, "--dport", strconv.Itoa(rule.ListenPort),
+			"-p", proto, "--dport", listenPortStr,
 			"-m", "comment", "--comment", commentBase,
 			"-j", "DNAT", "--to-destination", fmt.Sprintf("%s:%d", resolvedIP, rule.TargetPort),
 		})
-		// 2. POSTROUTING SNAT (--to-source 本机网卡IP)
+		// 2. POSTROUTING SNAT（使用 conntrack --ctstate DNAT --ctorigdstport 精准限定仅转发流量且区分同目标多规则）
 		cmds = append(cmds, []string{
 			"-t", "nat", action, m.postroutingChain,
-			"-p", proto, "-d", resolvedIP, "--dport", strconv.Itoa(rule.TargetPort),
+			"-p", proto, "-d", resolvedIP, "--dport", targetPortStr,
+			"-m", "conntrack", "--ctstate", "DNAT", "--ctorigdstport", listenPortStr,
 			"-m", "comment", "--comment", commentBase,
 			"-j", "SNAT", "--to-source", snatIP,
 		})
 		// 3. FILTER FORWARD 上行放行与字节计数
 		cmds = append(cmds, []string{
 			"-t", "filter", action, m.forwardChain,
-			"-p", proto, "-d", resolvedIP, "--dport", strconv.Itoa(rule.TargetPort),
+			"-p", proto, "-d", resolvedIP, "--dport", targetPortStr,
+			"-m", "conntrack", "--ctstate", "DNAT", "--ctorigdstport", listenPortStr,
 			"-m", "comment", "--comment", commentUp,
 			"-j", "ACCEPT",
 		})
 		// 4. FILTER FORWARD 下行放行与字节计数
 		cmds = append(cmds, []string{
 			"-t", "filter", action, m.forwardChain,
-			"-p", proto, "-s", resolvedIP, "--sport", strconv.Itoa(rule.TargetPort),
-			"-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED",
+			"-p", proto, "-s", resolvedIP, "--sport", targetPortStr,
+			"-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "--ctorigdstport", listenPortStr,
 			"-m", "comment", "--comment", commentDown,
 			"-j", "ACCEPT",
 		})
@@ -284,12 +330,40 @@ func (m *Manager) BuildRuleCommands(rule *model.ForwardRule, action string) [][]
 	return cmds
 }
 
+// collectPendingChainDeltasLocked 在清空 FORWARD 链前结算未入库的增量流量，避免规则重载导致流量丢失
+func (m *Manager) collectPendingChainDeltasLocked() map[int][2]int64 {
+	if m.effectiveDryRun {
+		return nil
+	}
+	counters := m.readRuleCounters()
+	deltas := make(map[int][2]int64)
+	for rid, cur := range counters {
+		prev, hasPrev := m.lastChainCounters[rid]
+		if !hasPrev {
+			continue
+		}
+		dUp := cur[0] - prev[0]
+		if dUp < 0 {
+			dUp = cur[0]
+		}
+		dDown := cur[1] - prev[1]
+		if dDown < 0 {
+			dDown = cur[1]
+		}
+		if dUp > 0 || dDown > 0 {
+			deltas[rid] = [2]int64{dUp, dDown}
+		}
+	}
+	return deltas
+}
+
 func (m *Manager) SyncAllRules(rules []*model.ForwardRule) ([]string, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	m.EnsureIPForwardEnabled()
 	m.ensureChains()
+
+	// 在 flush 前先结算最后一段尚未采样的 iptables 字节增量
+	pendingDeltas := m.collectPendingChainDeltasLocked()
 
 	var executed []string
 	flushArgs := [][]string{
@@ -306,22 +380,51 @@ func (m *Manager) SyncAllRules(rules []*model.ForwardRule) ([]string, error) {
 		m.lastChainCounters = make(map[int][2]int64)
 	}
 
+	var syncErr error
 	for _, r := range rules {
 		if !r.Enabled || r.ResolvedIP == nil || *r.ResolvedIP == "" {
 			continue
 		}
+		if !m.effectiveDryRun {
+			// 重建后该规则在链中的计数器从 0 起算，预置基线 0 确保下一轮采样不会漏计
+			m.lastChainCounters[r.ID] = [2]int64{0, 0}
+		}
 		for _, args := range m.BuildRuleCommands(r, "-A") {
 			if _, err := m.runCmd(args...); err != nil {
-				return executed, err
+				syncErr = err
+				break
 			}
 			executed = append(executed, "iptables "+strings.Join(args, " "))
 		}
+		if syncErr != nil {
+			break
+		}
 	}
 
-	if m.effectiveDryRun {
+	if m.useNativeRelay {
 		m.syncNativeListenersLocked(rules)
+	} else if m.effectiveDryRun {
+		m.stopAllNativeListenersLocked()
 	}
-	return executed, nil
+	m.mu.Unlock()
+
+	if len(pendingDeltas) > 0 {
+		database.DB.AddTrafficDelta(pendingDeltas)
+	}
+	return executed, syncErr
+}
+
+func (m *Manager) stopAllNativeListenersLocked() {
+	for rid, ln := range m.listeners {
+		close(ln.stopSignal)
+		if ln.tcpLn != nil {
+			_ = ln.tcpLn.Close()
+		}
+		if ln.udpConn != nil {
+			_ = ln.udpConn.Close()
+		}
+		delete(m.listeners, rid)
+	}
 }
 
 func (m *Manager) syncNativeListenersLocked(rules []*model.ForwardRule) {
@@ -373,36 +476,53 @@ func (m *Manager) startRuleListenerLocked(r *model.ForwardRule, spec string) {
 	}
 	targetAddr := fmt.Sprintf("%s:%d", *r.ResolvedIP, r.TargetPort)
 	listenAddr := fmt.Sprintf("0.0.0.0:%d", r.ListenPort)
+	boundAny := false
 
 	for _, proto := range expandProtocols(r.Protocol) {
 		if proto == "tcp" {
 			ln, err := net.Listen("tcp4", listenAddr)
-			if err == nil {
-				act.tcpLn = ln
-				go func(l net.Listener, dst string, c *ruleRelayCounter, stop <-chan struct{}) {
-					for {
-						conn, err := l.Accept()
-						if err != nil {
-							select {
-							case <-stop:
-								return
-							default:
-								continue
-							}
-						}
-						go handleTCPConn(conn, dst, c)
-					}
-				}(ln, targetAddr, cnt, act.stopSignal)
+			if err != nil {
+				log.Printf("[NATIVE-RELAY] 规则 #%d (%s) TCP 监听 %s 失败: %v", r.ID, r.Name, listenAddr, err)
+				continue
 			}
+			boundAny = true
+			act.tcpLn = ln
+			go func(l net.Listener, dst string, c *ruleRelayCounter, stop <-chan struct{}) {
+				for {
+					conn, err := l.Accept()
+					if err != nil {
+						select {
+						case <-stop:
+							return
+						default:
+							continue
+						}
+					}
+					go handleTCPConn(conn, dst, c)
+				}
+			}(ln, targetAddr, cnt, act.stopSignal)
 		} else if proto == "udp" {
 			pconn, err := net.ListenPacket("udp4", listenAddr)
-			if err == nil {
-				act.udpConn = pconn
-				go handleUDPRelay(pconn, targetAddr, cnt, act.stopSignal)
+			if err != nil {
+				log.Printf("[NATIVE-RELAY] 规则 #%d (%s) UDP 监听 %s 失败: %v", r.ID, r.Name, listenAddr, err)
+				continue
 			}
+			boundAny = true
+			act.udpConn = pconn
+			go handleUDPRelay(pconn, targetAddr, cnt, act.stopSignal)
 		}
 	}
-	m.listeners[r.ID] = act
+	if boundAny {
+		m.listeners[r.ID] = act
+	}
+}
+
+func closeWriteConn(c net.Conn) {
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	} else {
+		_ = c.Close()
+	}
 }
 
 func handleTCPConn(client net.Conn, targetAddr string, cnt *ruleRelayCounter) {
@@ -417,22 +537,58 @@ func handleTCPConn(client net.Conn, targetAddr string, cnt *ruleRelayCounter) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(up, client)
-		if n > 0 {
-			cnt.upBytes.Add(n)
-		}
+		_, _ = io.Copy(&countingWriter{dst: up, add: cnt.addUp}, client)
+		closeWriteConn(up)
 	}()
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(client, up)
-		if n > 0 {
-			cnt.downBytes.Add(n)
-		}
+		_, _ = io.Copy(&countingWriter{dst: client, add: cnt.addDown}, up)
+		closeWriteConn(client)
 	}()
 	wg.Wait()
 }
 
+type udpSession struct {
+	upConn     *net.UDPConn
+	clientAddr net.Addr
+	lastActive int64 // unix seconds
+}
+
+const (
+	maxUDPSessions    = 2048
+	udpSessionTimeout = 60 * time.Second
+)
+
 func handleUDPRelay(pconn net.PacketConn, targetAddr string, cnt *ruleRelayCounter, stop <-chan struct{}) {
+	dstUDP, err := net.ResolveUDPAddr("udp4", targetAddr)
+	if err != nil {
+		log.Printf("[NATIVE-RELAY] 解析 UDP 目标地址 %s 失败: %v", targetAddr, err)
+		return
+	}
+
+	var sessMu sync.Mutex
+	sessions := make(map[string]*udpSession)
+
+	cleanupSession := func(key string, sess *udpSession) {
+		sessMu.Lock()
+		if cur, ok := sessions[key]; ok && cur == sess {
+			delete(sessions, key)
+		}
+		sessMu.Unlock()
+		_ = sess.upConn.Close()
+	}
+
+	// 停止时回收所有活跃 UDP 上游连接
+	go func() {
+		<-stop
+		sessMu.Lock()
+		for k, s := range sessions {
+			_ = s.upConn.Close()
+			delete(sessions, k)
+		}
+		sessMu.Unlock()
+	}()
+
 	buf := make([]byte, 65535)
 	for {
 		n, clientAddr, err := pconn.ReadFrom(buf)
@@ -444,25 +600,67 @@ func handleUDPRelay(pconn net.PacketConn, targetAddr string, cnt *ruleRelayCount
 				continue
 			}
 		}
-		if n > 0 {
-			cnt.upBytes.Add(int64(n))
-			payload := append([]byte(nil), buf[:n]...)
-			go func(data []byte, cAddr net.Addr) {
-				up, err := net.DialTimeout("udp4", targetAddr, 5*time.Second)
-				if err != nil {
-					return
-				}
-				defer up.Close()
-				_ = up.SetDeadline(time.Now().Add(5 * time.Second))
-				_, _ = up.Write(data)
-				resp := make([]byte, 65535)
-				rn, err := up.Read(resp)
-				if err == nil && rn > 0 {
-					cnt.downBytes.Add(int64(rn))
-					_, _ = pconn.WriteTo(resp[:rn], cAddr)
-				}
-			}(payload, clientAddr)
+		if n <= 0 {
+			continue
 		}
+
+		cnt.addUp(int64(n))
+		key := clientAddr.String()
+		nowUnix := time.Now().Unix()
+
+		sessMu.Lock()
+		sess, ok := sessions[key]
+		if !ok {
+			if len(sessions) >= maxUDPSessions {
+				// 淘汰最久未活跃的会话以控制内存与 FD 上限
+				var oldestKey string
+				var oldestTime int64 = math.MaxInt64
+				for k, s := range sessions {
+					t := atomic.LoadInt64(&s.lastActive)
+					if t < oldestTime {
+						oldestTime = t
+						oldestKey = k
+					}
+				}
+				if oldestKey != "" {
+					_ = sessions[oldestKey].upConn.Close()
+					delete(sessions, oldestKey)
+				}
+			}
+			upConn, dialErr := net.DialUDP("udp4", nil, dstUDP)
+			if dialErr != nil {
+				sessMu.Unlock()
+				continue
+			}
+			sess = &udpSession{
+				upConn:     upConn,
+				clientAddr: clientAddr,
+				lastActive: nowUnix,
+			}
+			sessions[key] = sess
+			go func(k string, s *udpSession) {
+				defer cleanupSession(k, s)
+				resp := make([]byte, 65535)
+				for {
+					_ = s.upConn.SetReadDeadline(time.Now().Add(udpSessionTimeout))
+					rn, rerr := s.upConn.Read(resp)
+					if rerr != nil {
+						return
+					}
+					if rn > 0 {
+						atomic.StoreInt64(&s.lastActive, time.Now().Unix())
+						cnt.addDown(int64(rn))
+						_, _ = pconn.WriteTo(resp[:rn], s.clientAddr)
+					}
+				}
+			}(key, sess)
+		} else {
+			atomic.StoreInt64(&sess.lastActive, nowUnix)
+		}
+		upConn := sess.upConn
+		sessMu.Unlock()
+
+		_, _ = upConn.Write(buf[:n])
 	}
 }
 
@@ -472,7 +670,7 @@ func (m *Manager) readRuleCounters() map[int][2]int64 {
 	res := make(map[int][2]int64)
 	if m.effectiveDryRun {
 		for rid, c := range m.relayCounters {
-			res[rid] = [2]int64{c.upBytes.Load(), c.downBytes.Load()}
+			res[rid] = [2]int64{c.loadUp(), c.loadDown()}
 		}
 		return res
 	}
@@ -556,6 +754,13 @@ func (m *Manager) readHostNicBytes() (int64, int64) {
 	return 0, 0
 }
 
+func roundSpeed(bytes int64, dt float64) float64 {
+	if bytes <= 0 || dt <= 0 {
+		return 0
+	}
+	return math.Round(float64(bytes)/dt*100) / 100
+}
+
 func (m *Manager) SampleTraffic() {
 	rules, err := database.DB.ListRules()
 	if err != nil {
@@ -586,21 +791,16 @@ func (m *Manager) SampleTraffic() {
 	}
 	m.lastHostNetBytes = [2]int64{curOut, curIn}
 
-	m.HostUpSpeed = float64(int64(float64(hostDeltaUp)/dt*100+0.5)) / 100
-	m.HostDownSpeed = float64(int64(float64(hostDeltaDown)/dt*100+0.5)) / 100
-	m.HostUpBytes += hostDeltaUp
-	m.HostDownBytes += hostDeltaDown
+	m.hostUpSpeed = roundSpeed(hostDeltaUp, dt)
+	m.hostDownSpeed = roundSpeed(hostDeltaDown, dt)
+	m.hostUpBytes += hostDeltaUp
+	m.hostDownBytes += hostDeltaDown
 
 	counters := m.readRuleCounters()
-	var enabledCount int64
-	for _, r := range rules {
-		if r.Enabled && r.ResolvedIP != nil && *r.ResolvedIP != "" {
-			enabledCount++
-		}
-	}
-
+	existingIDs := make(map[int]bool, len(rules))
 	deltas := make(map[int][2]int64)
 	for _, r := range rules {
+		existingIDs[r.ID] = true
 		if !r.Enabled || r.ResolvedIP == nil || *r.ResolvedIP == "" {
 			m.ruleSpeeds[r.ID] = [2]float64{0, 0}
 			continue
@@ -621,17 +821,21 @@ func (m *Manager) SampleTraffic() {
 			dDown = cur[1]
 		}
 
-		if m.effectiveDryRun && dUp == 0 && dDown == 0 && enabledCount > 0 {
-			dUp = hostDeltaUp / enabledCount
-			dDown = hostDeltaDown / enabledCount
-		}
-
 		m.ruleSpeeds[r.ID] = [2]float64{
-			float64(int64(float64(dUp)/dt*100+0.5)) / 100,
-			float64(int64(float64(dDown)/dt*100+0.5)) / 100,
+			roundSpeed(dUp, dt),
+			roundSpeed(dDown, dt),
 		}
 		if dUp > 0 || dDown > 0 {
 			deltas[r.ID] = [2]int64{dUp, dDown}
+		}
+	}
+
+	// 清理已删除规则的缓存计数，防止内存缓慢增长
+	for rid := range m.ruleSpeeds {
+		if !existingIDs[rid] {
+			delete(m.ruleSpeeds, rid)
+			delete(m.lastChainCounters, rid)
+			delete(m.relayCounters, rid)
 		}
 	}
 	m.mu.Unlock()
@@ -648,13 +852,28 @@ func (m *Manager) GetRuleSpeed(ruleID int) (float64, float64) {
 	return sp[0], sp[1]
 }
 
+func (m *Manager) GetHostTraffic() (upSpeed, downSpeed float64, upBytes, downBytes int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hostUpSpeed, m.hostDownSpeed, m.hostUpBytes, m.hostDownBytes
+}
+
 func (m *Manager) GetStatus(activeRules []*model.ForwardRule) map[string]interface{} {
+	m.mu.Lock()
+	preChain := m.preroutingChain
+	postChain := m.postroutingChain
+	fwdChain := m.forwardChain
+	effDryRun := m.effectiveDryRun
+	isLinux := m.isLinux
+	isMacOS := m.isMacOS
+	m.mu.Unlock()
+
 	nics := GetLocalNicIPs()
 	defaultSnat := GetLocalSnatIP("")
 	sysName := runtime.GOOS
 
 	preview := []string{
-		fmt.Sprintf("# 运行平台: %s | 专用链: nat/%s, nat/%s, filter/%s", sysName, m.preroutingChain, m.postroutingChain, m.forwardChain),
+		fmt.Sprintf("# 运行平台: %s | 专用链: nat/%s, nat/%s, filter/%s", sysName, preChain, postChain, fwdChain),
 		fmt.Sprintf("# 本机网卡默认 SNAT 源 IP: %s", defaultSnat),
 		"sysctl -w net.ipv4.ip_forward=1",
 	}
@@ -677,10 +896,10 @@ func (m *Manager) GetStatus(activeRules []*model.ForwardRule) map[string]interfa
 	}
 
 	return map[string]interface{}{
-		"dry_run":            m.effectiveDryRun,
+		"dry_run":            effDryRun,
 		"os_name":            sysName,
-		"is_linux":           m.isLinux,
-		"is_macos":           m.isMacOS,
+		"is_linux":           isLinux,
+		"is_macos":           isMacOS,
 		"ip_forward_enabled": m.CheckIPForwardStatus(),
 		"default_snat_ip":    defaultSnat,
 		"local_nics":         nics,
