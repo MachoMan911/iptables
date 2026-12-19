@@ -204,8 +204,10 @@ func TestBuildFirewallAndWhitelistCommands(t *testing.T) {
 	if len(emptyPre) != 1 || strings.Join(emptyPre[0], " ") != "-t nat -A IPT_FWD_PREROUTING -j IPT_FWD_DNAT" {
 		t.Fatalf("empty firewall rules should jump PREROUTING to DNAT: %v", emptyPre)
 	}
-	if len(emptyFwd) != 3 || !strings.Contains(strings.Join(emptyFwd[2], " "), "ipt_fw_fwd_default_deny -j DROP") {
-		t.Fatalf("empty firewall rules should still enforce FORWARD default-deny: %v", emptyFwd)
+	if len(emptyFwd) != 4 ||
+		!strings.Contains(strings.Join(emptyFwd[1], " "), "ipt_fw_fwd_stale_dnat_drop -j DROP") ||
+		!strings.Contains(strings.Join(emptyFwd[3], " "), "ipt_fw_fwd_default_deny -j DROP") {
+		t.Fatalf("empty firewall rules should drop stale DNAT and enforce FORWARD default-deny: %v", emptyFwd)
 	}
 
 	// 验证转发规则白名单 DNAT & FWD_ALLOW
@@ -304,5 +306,45 @@ func TestMangleAcctCtprotoAndCompatFallback(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(fb, " "), "conntrack") || strings.Contains(strings.Join(fb, " "), "ctorigdstport") {
 		t.Fatalf("fallback did not cleanly strip orphan conntrack: %v", fb)
+	}
+}
+
+func TestStaleConntrackDetectionAndNetlinkMsg(t *testing.T) {
+	// 复现真实场景：规则 #1 (19147) 目标已由 108.202.51.163 改为 10.64.11.2 (SNAT 10.64.11.1)，
+	// 但 conntrack 中仍残留 WireGuard 旧 UDP [ASSURED] 条目，同时存在本机 80/51820 连接和另一条健康转发连接
+	procSample := strings.Join([]string{
+		"ipv4     2 tcp      6 431997 ESTABLISHED src=108.202.51.163 dst=10.77.17.180 sport=51797 dport=80 src=10.77.17.180 dst=108.202.51.163 sport=80 dport=51797 [ASSURED] mark=0 zone=0 use=2",
+		"ipv4     2 udp      17 119 src=10.100.129.115 dst=10.77.17.180 sport=13232 dport=19147 src=108.202.51.163 dst=10.77.17.180 sport=19147 dport=13232 [ASSURED] mark=0 zone=0 use=2",
+		"ipv4     2 udp      17 119 src=108.202.51.163 dst=10.77.17.180 sport=36637 dport=51820 src=10.77.17.180 dst=108.202.51.163 sport=51820 dport=36637 [ASSURED] mark=0 zone=0 use=2",
+		"ipv4     2 tcp      6 300 ESTABLISHED src=1.2.3.4 dst=10.77.17.180 sport=44444 dport=33345 src=108.202.51.163 dst=10.77.17.180 sport=21345 dport=44444 [ASSURED] mark=0 zone=0 use=2",
+	}, "\n")
+
+	entries := parseProcConntrack(procSample)
+	if len(entries) != 4 {
+		t.Fatalf("expected 4 parsed conntrack entries, got %d", len(entries))
+	}
+
+	rules := []*model.ForwardRule{
+		{
+			ID: 1, Name: "Verizon-wireguard", Protocol: "tcp+udp", ListenPort: 19147,
+			TargetHost: "10.64.11.2", TargetPort: 19147, ResolvedIP: ptrStr("10.64.11.2"), SnatIP: ptrStr("10.64.11.1"), Enabled: true,
+		},
+		{
+			ID: 2, Name: "Verizon-ss", Protocol: "tcp+udp", ListenPort: 33345,
+			TargetHost: "108.202.51.163", TargetPort: 21345, ResolvedIP: ptrStr("108.202.51.163"), SnatIP: ptrStr("10.77.17.180"), Enabled: true,
+		},
+	}
+
+	stale := findStaleConntrackEntries(entries, rules, func(string) string { return "10.77.17.180" })
+	if len(stale) != 1 {
+		t.Fatalf("expected exactly 1 stale entry (old WireGuard 19147), got %d: %+v", len(stale), stale)
+	}
+	if stale[0].OrigDport != 19147 || stale[0].ReplySrc != "108.202.51.163" {
+		t.Fatalf("unexpected stale entry selected: %+v", stale[0])
+	}
+
+	msg, ok := buildConntrackDeleteNetlinkMsg(stale[0], 1)
+	if !ok || len(msg) < 40 || len(msg)%4 != 0 {
+		t.Fatalf("invalid netlink delete message: ok=%v len=%d", ok, len(msg))
 	}
 }

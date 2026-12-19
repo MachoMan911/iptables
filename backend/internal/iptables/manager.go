@@ -919,10 +919,14 @@ func (m *Manager) BuildFirewallCommands(fwRules []*model.FirewallRule, forwardRu
 	// nat/IPT_FWD_PREROUTING 末尾跳转至 IPT_FWD_DNAT：所有已启用的转发规则自动进入 DNAT 过白
 	preGuardCmds = append(preGuardCmds, []string{"-t", "nat", "-A", m.preroutingChain, "-j", m.dnatChain})
 
-	// filter/IPT_FWD_FORWARD：先跳转至 IPT_FWD_FWD_ALLOW 自动放行已启用的转发规则并精确统计流量，
-	// 再放行用户自定义转发白名单的已建立回包，最后默认全部禁止（DROP）
+	// filter/IPT_FWD_FORWARD：
+	// 1. 先跳转至 IPT_FWD_FWD_ALLOW 自动放行已启用的转发规则并精确统计流量
+	// 2. 拦截已失效/停用/目标变更但仍残留于 conntrack 的陈旧 DNAT 流（防止 UDP/WireGuard 长期粘滞在旧目标）
+	// 3. 放行用户自定义非 DNAT 转发白名单的已建立回包
+	// 4. 末尾默认全部禁止（DROP）
 	fwdGuardCmds = append(fwdGuardCmds,
 		[]string{"-t", "filter", "-A", m.forwardChain, "-j", m.fwdAllowChain},
+		[]string{"-t", "filter", "-A", m.forwardChain, "-m", "conntrack", "--ctstate", "DNAT", "-m", "comment", "--comment", "ipt_fw_fwd_stale_dnat_drop", "-j", "DROP"},
 		[]string{"-t", "filter", "-A", m.forwardChain, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-m", "comment", "--comment", "ipt_fw_fwd_estab", "-j", "ACCEPT"},
 		[]string{"-t", "filter", "-A", m.forwardChain, "-m", "comment", "--comment", "ipt_fw_fwd_default_deny", "-j", "DROP"},
 	)
@@ -1250,12 +1254,17 @@ func (m *Manager) SyncAll(rules []*model.ForwardRule, fwRules []*model.FirewallR
 		}
 	}
 
+	isLinuxLive := m.isLinux && !m.effectiveDryRun
 	if m.useNativeRelay {
 		m.syncNativeListenersLocked(rules)
 	} else if m.effectiveDryRun {
 		m.stopAllNativeListenersLocked()
 	}
 	m.mu.Unlock()
+
+	if isLinuxLive {
+		purgeStaleConntrackFlows(rules)
+	}
 
 	if len(pendingDeltas) > 0 {
 		database.DB.AddTrafficDelta(pendingDeltas)
