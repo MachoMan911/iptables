@@ -362,10 +362,40 @@
                     {{ f.port ? `:${f.port}` : "(全部端口)" }}
                   </span>
                 </td>
-                <td data-label="来源 IP & 网卡" class="mono">
+                <td data-label="来源 IP & 网卡" class="mono td-source-ips">
                   <div class="cell-content">
-                    <span>{{ f.source_cidr || "0.0.0.0/0 (全部来源)" }}</span>
-                    <span v-if="f.in_interface" style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">
+                    <template v-if="!f.source_cidr">
+                      <span>0.0.0.0/0 (全部来源)</span>
+                    </template>
+                    <template v-else-if="parseIpEntries(f.source_cidr).length === 1">
+                      <span>{{ parseIpEntries(f.source_cidr)[0] }}</span>
+                    </template>
+                    <div
+                      v-else
+                      class="ip-tag-list"
+                      :title="parseIpEntries(f.source_cidr).join('\n')"
+                    >
+                      <span
+                        v-for="ip in visibleSourceIps(f)"
+                        :key="ip"
+                        class="ip-tag"
+                      >
+                        {{ ip }}
+                      </span>
+                      <button
+                        v-if="parseIpEntries(f.source_cidr).length > MAX_INLINE_IPS"
+                        type="button"
+                        class="ip-tag-toggle"
+                        @click="toggleExpandSourceIps(f.id)"
+                      >
+                        {{
+                          expandedFwSourceIds[f.id]
+                            ? "收起"
+                            : `+${parseIpEntries(f.source_cidr).length - MAX_INLINE_IPS} 更多`
+                        }}
+                      </button>
+                    </div>
+                    <span v-if="f.in_interface" style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">
                       网卡: {{ f.in_interface }}
                     </span>
                   </div>
@@ -570,16 +600,19 @@
               />
             </div>
           </div>
-          <div class="form-row">
-            <div class="form-group">
-              <label class="form-label">来源 IP / CIDR 网段</label>
-              <input
-                v-model="firewallForm.source_cidr"
-                type="text"
-                class="form-control mono"
-                placeholder="留空代表 0.0.0.0/0 (所有外网)"
-              />
+          <div class="form-group">
+            <label class="form-label">来源 IP / CIDR 网段（支持多个，留空代表全部来源）</label>
+            <textarea
+              v-model="firewallForm.source_cidr"
+              class="form-control mono textarea-control"
+              rows="2"
+              placeholder="留空代表 0.0.0.0/0 (所有来源)；支持多个 IPv4 或网段，用逗号、空格或换行分隔，如：&#10;10.100.129.115/32, 172.31.12.49/32, 10.42.3.163/32"
+            ></textarea>
+            <div class="form-hint">
+              已识别 <strong style="color:var(--text);">{{ parsedModalSourceCount }}</strong> 个来源条目（最多 64 个，保存后自动去重并为每个 IP/网段生成独立 iptables 规则）
             </div>
+          </div>
+          <div class="form-row">
             <div class="form-group">
               <label class="form-label">入站网卡（可选）</label>
               <select v-model="firewallForm.in_interface" class="form-control">
@@ -595,11 +628,13 @@
                 </option>
               </select>
             </div>
+            <div class="form-group">
+              <label class="form-label">匹配优先级 (1 ~ 9999，越小越优先) *</label>
+              <input v-model.number="firewallForm.priority" type="number" class="form-control" min="1" max="9999" required />
+            </div>
           </div>
-          <div class="form-group">
-            <label class="form-label">匹配优先级 (1 ~ 9999，数字越小越优先) *</label>
-            <input v-model.number="firewallForm.priority" type="number" class="form-control" min="1" max="9999" required />
-            <div class="form-hint">默认策略为全部禁止 (DROP)，常规白名单放行保持默认优先级 10；如需对已放行端口中的特定 IP 单独拉黑，可选择 DROP 并设更小优先级（如 5）。</div>
+          <div class="form-hint" style="margin-top:-10px;margin-bottom:14px;">
+            默认策略为全部禁止 (DROP)，常规白名单放行保持默认优先级 10；如需对已放行端口中的特定 IP 单独拉黑，可选择 DROP 并设更小优先级（如 5）。
           </div>
           <div class="form-group" style="display:flex; align-items:center; gap:8px; margin-top:8px;">
             <input id="fwEnabledChk" v-model="firewallForm.enabled" type="checkbox" style="width:16px; height:16px;" />
@@ -1108,6 +1143,37 @@ async function deleteRule(r) {
   }
 }
 
+const MAX_INLINE_IPS = 4;
+const expandedFwSourceIds = reactive({});
+
+function parseIpEntries(raw) {
+  if (!raw) return [];
+  return String(raw)
+    .split(/[,，;；\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function visibleSourceIps(f) {
+  const list = parseIpEntries(f.source_cidr);
+  if (list.length <= MAX_INLINE_IPS || expandedFwSourceIds[f.id]) {
+    return list;
+  }
+  return list.slice(0, MAX_INLINE_IPS);
+}
+
+function toggleExpandSourceIps(id) {
+  expandedFwSourceIds[id] = !expandedFwSourceIds[id];
+}
+
+const parsedModalSourceCount = computed(() => {
+  const list = parseIpEntries(firewallForm.source_cidr);
+  if (list.some((s) => s === "0.0.0.0/0" || s.toLowerCase() === "any")) {
+    return "全部 (0.0.0.0/0)";
+  }
+  return new Set(list).size;
+});
+
 function onFirewallActionChange() {
   if (!firewallForm.id) {
     firewallForm.priority = firewallForm.action === "ACCEPT" ? 10 : 5;
@@ -1128,7 +1194,7 @@ function openFirewallModal(f = null) {
     firewallForm.direction = f.direction;
     firewallForm.protocol = f.protocol;
     firewallForm.port = f.port || "";
-    firewallForm.source_cidr = f.source_cidr || "";
+    firewallForm.source_cidr = parseIpEntries(f.source_cidr).join(", ");
     firewallForm.in_interface = f.in_interface || "";
     firewallForm.priority = f.priority;
     firewallForm.enabled = f.enabled;

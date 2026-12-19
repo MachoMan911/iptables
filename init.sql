@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS `firewall_rules` (
     `direction` VARCHAR(16) NOT NULL DEFAULT 'input' COMMENT '作用范围: input(本机入站), forward(转发通道), both(全局)',
     `protocol` VARCHAR(16) NOT NULL DEFAULT 'tcp' COMMENT '协议: tcp, udp, tcp+udp, icmp, all',
     `port` VARCHAR(128) DEFAULT NULL COMMENT '目标端口(支持单端口/范围8000:8080/多端口80,443,留空表示全部端口)',
-    `source_cidr` VARCHAR(64) DEFAULT NULL COMMENT '来源IP或CIDR网段(留空表示0.0.0.0/0全部来源)',
+    `source_cidr` VARCHAR(1024) DEFAULT NULL COMMENT '来源IP或CIDR网段(支持多个,逗号分隔;留空表示0.0.0.0/0全部来源)',
     `in_interface` VARCHAR(32) DEFAULT NULL COMMENT '入站网卡(如eth0,留空表示全部网卡)',
     `priority` INT NOT NULL DEFAULT 10 COMMENT '匹配优先级(数字越小越优先,如黑名单特例5,白名单10)',
     `enabled` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否启用: 1启用, 0停用',

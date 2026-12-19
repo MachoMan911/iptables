@@ -418,7 +418,75 @@ td {
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 10px;
+  gap: 12px 16px;
+}
+
+.preview-header > div {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.preview-header > .btn {
+  flex-shrink: 0;
+}
+
+/* 防火墙多 IP 来源列自适应容器与标签 */
+.td-source-ips {
+  white-space: normal;
+  min-width: 170px;
+  max-width: clamp(220px, 24vw, 380px);
+}
+
+.ip-tag-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+}
+
+.ip-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #e2e8f0;
+  background: rgba(11, 17, 32, 0.72);
+  border: 1px solid rgba(59, 130, 246, 0.28);
+  border-radius: 6px;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ip-tag-toggle {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: #60a5fa;
+  background: rgba(59, 130, 246, 0.12);
+  border: 1px solid rgba(59, 130, 246, 0.32);
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s;
+}
+
+.ip-tag-toggle:hover {
+  background: rgba(59, 130, 246, 0.24);
+  color: #93c5fd;
+}
+
+.textarea-control {
+  resize: vertical;
+  min-height: 68px;
+  line-height: 1.5;
+  font-size: 13px;
 }
 
 tr:last-child td {
@@ -629,6 +697,16 @@ tbody tr:hover td {
     align-items: flex-end;
     text-align: right;
     min-width: 0;
+  }
+
+  .responsive-table .td-source-ips {
+    max-width: none;
+    min-width: 0;
+    align-items: flex-start;
+  }
+
+  .responsive-table .ip-tag-list {
+    justify-content: flex-end;
   }
 
   .responsive-table .rule-actions {

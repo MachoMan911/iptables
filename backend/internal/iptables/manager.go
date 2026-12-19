@@ -64,7 +64,7 @@ func NormalizeWhitelistIPs(raw string) (*string, error) {
 		return nil, nil
 	}
 	parts := strings.FieldsFunc(s, func(r rune) bool {
-		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+		return r == ',' || r == '，' || r == ';' || r == '；' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
 	})
 	seen := make(map[string]bool)
 	var out []string
@@ -94,6 +94,47 @@ func NormalizeWhitelistIPs(raw string) (*string, error) {
 	joined := strings.Join(out, ",")
 	if len(joined) > 512 {
 		return nil, fmt.Errorf("白名单总长度不能超过 512 个字符")
+	}
+	return &joined, nil
+}
+
+// NormalizeSourceCIDRs 校验并规范化防火墙规则的来源 IP / CIDR 列表（支持逗号/分号/空格/换行分隔的多个 IPv4 或网段；留空或包含 0.0.0.0/0 / any 表示全部来源）
+func NormalizeSourceCIDRs(raw string) (*string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, nil
+	}
+	parts := strings.FieldsFunc(s, func(r rune) bool {
+		return r == ',' || r == '，' || r == ';' || r == '；' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
+	seen := make(map[string]bool)
+	var out []string
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if p == "0.0.0.0/0" || strings.EqualFold(p, "any") {
+			return nil, nil
+		}
+		norm, err := NormalizeIPv4OrCIDR(p)
+		if err != nil {
+			return nil, fmt.Errorf("来源 IP/网段 [%s] 无效: %v", p, err)
+		}
+		if norm != nil && !seen[*norm] {
+			seen[*norm] = true
+			out = append(out, *norm)
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	if len(out) > 64 {
+		return nil, fmt.Errorf("单条防火墙规则来源 IP/网段不能超过 64 个")
+	}
+	joined := strings.Join(out, ",")
+	if len(joined) > 1024 {
+		return nil, fmt.Errorf("来源 IP/网段总长度不能超过 1024 个字符")
 	}
 	return &joined, nil
 }
@@ -780,13 +821,21 @@ func appendPortMatchArgs(args []string, portSpec string) []string {
 	return append(args, "--dport", portSpec)
 }
 
-func buildFirewallMatchBase(fw *model.FirewallRule, proto string) []string {
+func expandFirewallSources(raw *string) []string {
+	entries := ParseWhitelistEntries(raw)
+	if len(entries) == 0 {
+		return []string{""}
+	}
+	return entries
+}
+
+func buildFirewallMatchBase(fw *model.FirewallRule, proto string, srcCIDR string) []string {
 	var base []string
 	if fw.InInterface != nil && strings.TrimSpace(*fw.InInterface) != "" {
 		base = append(base, "-i", strings.TrimSpace(*fw.InInterface))
 	}
-	if fw.SourceCIDR != nil && strings.TrimSpace(*fw.SourceCIDR) != "" {
-		base = append(base, "-s", strings.TrimSpace(*fw.SourceCIDR))
+	if srcCIDR != "" {
+		base = append(base, "-s", srcCIDR)
 	}
 	if proto != "" && proto != "all" {
 		base = append(base, "-p", proto)
@@ -844,14 +893,17 @@ func (m *Manager) BuildFirewallCommands(fwRules []*model.FirewallRule, forwardRu
 			portSpec = strings.TrimSpace(*r.Port)
 		}
 		comment := fmt.Sprintf("ipt_fw_%d", r.ID)
+		sources := expandFirewallSources(r.SourceCIDR)
 		for _, proto := range expandProtocols(r.Protocol) {
-			cmd := []string{"-t", "filter", "-A", m.inputChain}
-			cmd = append(cmd, buildFirewallMatchBase(r, proto)...)
-			if proto == "tcp" || proto == "udp" {
-				cmd = appendPortMatchArgs(cmd, portSpec)
+			for _, src := range sources {
+				cmd := []string{"-t", "filter", "-A", m.inputChain}
+				cmd = append(cmd, buildFirewallMatchBase(r, proto, src)...)
+				if proto == "tcp" || proto == "udp" {
+					cmd = appendPortMatchArgs(cmd, portSpec)
+				}
+				cmd = append(cmd, "-m", "comment", "--comment", comment, "-j", action)
+				inputCmds = append(inputCmds, cmd)
 			}
-			cmd = append(cmd, "-m", "comment", "--comment", comment, "-j", action)
-			inputCmds = append(inputCmds, cmd)
 		}
 	}
 	// 转发规则若配置了来源白名单，非白名单流量跳过 DNAT 后进入 INPUT，显式静默丢弃
@@ -899,38 +951,41 @@ func (m *Manager) BuildFirewallCommands(fwRules []*model.FirewallRule, forwardRu
 			fwdTarget = "ACCEPT"
 		}
 
+		sources := expandFirewallSources(r.SourceCIDR)
 		for _, proto := range expandProtocols(r.Protocol) {
-			base := buildFirewallMatchBase(r, proto)
+			for _, src := range sources {
+				base := buildFirewallMatchBase(r, proto, src)
 
-			// nat/IPT_FWD_PREROUTING 守卫
-			preCmd := append([]string{"-t", "nat", "-A", m.preroutingChain}, base...)
-			if proto == "tcp" || proto == "udp" {
-				preCmd = appendPortMatchArgs(preCmd, portSpec)
-			}
-			preCmd = append(preCmd, "-m", "comment", "--comment", comment, "-j", preTarget)
-			preGuardCmds = append(preGuardCmds, preCmd)
-
-			// filter/IPT_FWD_FORWARD 守卫（同时支持匹配目标端口与 DNAT 前原始监听端口）
-			if (proto == "tcp" || proto == "udp") && portSpec != "" {
-				// 匹配 DNAT 前的原始监听端口（如控制本机转发监听端口）
-				for _, item := range strings.Split(portSpec, ",") {
-					item = strings.TrimSpace(item)
-					if item == "" {
-						continue
-					}
-					origCmd := append([]string{"-t", "filter", "-A", m.forwardChain}, base...)
-					origCmd = append(origCmd, "-m", "conntrack", "--ctproto", proto, "--ctstate", "DNAT", "--ctorigdstport", item, "-m", "comment", "--comment", comment, "-j", fwdTarget)
-					fwdGuardCmds = append(fwdGuardCmds, origCmd)
+				// nat/IPT_FWD_PREROUTING 守卫
+				preCmd := append([]string{"-t", "nat", "-A", m.preroutingChain}, base...)
+				if proto == "tcp" || proto == "udp" {
+					preCmd = appendPortMatchArgs(preCmd, portSpec)
 				}
-				// 同时匹配目标端口
-				dstCmd := append([]string{"-t", "filter", "-A", m.forwardChain}, base...)
-				dstCmd = appendPortMatchArgs(dstCmd, portSpec)
-				dstCmd = append(dstCmd, "-m", "comment", "--comment", comment, "-j", fwdTarget)
-				fwdGuardCmds = append(fwdGuardCmds, dstCmd)
-			} else {
-				fwdCmd := append([]string{"-t", "filter", "-A", m.forwardChain}, base...)
-				fwdCmd = append(fwdCmd, "-m", "comment", "--comment", comment, "-j", fwdTarget)
-				fwdGuardCmds = append(fwdGuardCmds, fwdCmd)
+				preCmd = append(preCmd, "-m", "comment", "--comment", comment, "-j", preTarget)
+				preGuardCmds = append(preGuardCmds, preCmd)
+
+				// filter/IPT_FWD_FORWARD 守卫（同时支持匹配目标端口与 DNAT 前原始监听端口）
+				if (proto == "tcp" || proto == "udp") && portSpec != "" {
+					// 匹配 DNAT 前的原始监听端口（如控制本机转发监听端口）
+					for _, item := range strings.Split(portSpec, ",") {
+						item = strings.TrimSpace(item)
+						if item == "" {
+							continue
+						}
+						origCmd := append([]string{"-t", "filter", "-A", m.forwardChain}, base...)
+						origCmd = append(origCmd, "-m", "conntrack", "--ctproto", proto, "--ctstate", "DNAT", "--ctorigdstport", item, "-m", "comment", "--comment", comment, "-j", fwdTarget)
+						fwdGuardCmds = append(fwdGuardCmds, origCmd)
+					}
+					// 同时匹配目标端口
+					dstCmd := append([]string{"-t", "filter", "-A", m.forwardChain}, base...)
+					dstCmd = appendPortMatchArgs(dstCmd, portSpec)
+					dstCmd = append(dstCmd, "-m", "comment", "--comment", comment, "-j", fwdTarget)
+					fwdGuardCmds = append(fwdGuardCmds, dstCmd)
+				} else {
+					fwdCmd := append([]string{"-t", "filter", "-A", m.forwardChain}, base...)
+					fwdCmd = append(fwdCmd, "-m", "comment", "--comment", comment, "-j", fwdTarget)
+					fwdGuardCmds = append(fwdGuardCmds, fwdCmd)
+				}
 			}
 		}
 	}

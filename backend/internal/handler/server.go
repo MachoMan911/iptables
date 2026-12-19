@@ -181,7 +181,7 @@ func validateFirewallRuleMutation(req *model.FirewallRuleMutationRequest) (*mode
 	}
 	var srcPtr *string
 	if req.SourceCIDR != nil {
-		s, err := iptables.NormalizeIPv4OrCIDR(*req.SourceCIDR)
+		s, err := iptables.NormalizeSourceCIDRs(*req.SourceCIDR)
 		if err != nil {
 			return nil, err
 		}

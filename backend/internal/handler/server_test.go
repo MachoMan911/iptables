@@ -378,8 +378,11 @@ func TestFirewallRulesCRUDAndValidation(t *testing.T) {
 		"name": "特例拉黑恶意IP", "action": "DROP", "direction": "both", "protocol": "all", "source_cidr": "9.9.9.9", "priority": 5, "enabled": true,
 	})
 	rAllow := createFW(map[string]interface{}{
-		"name": "放行办公网3306", "action": "ACCEPT", "direction": "input", "protocol": "tcp", "port": "3306", "source_cidr": "10.0.0.0/8", "priority": 100, "enabled": true,
+		"name": "放行办公网3306", "action": "ACCEPT", "direction": "input", "protocol": "tcp", "port": "3306", "source_cidr": "10.0.0.0/8, 172.31.12.49\n10.42.3.163/32", "priority": 100, "enabled": true,
 	})
+	if rAllow.SourceCIDR == nil || *rAllow.SourceCIDR != "10.0.0.0/8,172.31.12.49,10.42.3.163/32" {
+		t.Fatalf("expected normalized multi-IP source_cidr, got %v", rAllow.SourceCIDR)
+	}
 
 	// 4. 列表应按 priority 升序返回（priority=5 最先，100 最后）
 	rec := httptest.NewRecorder()

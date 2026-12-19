@@ -348,3 +348,61 @@ func TestStaleConntrackDetectionAndNetlinkMsg(t *testing.T) {
 		t.Fatalf("invalid netlink delete message: ok=%v len=%d", ok, len(msg))
 	}
 }
+
+func TestMultiSourceCIDRFirewallCommands(t *testing.T) {
+	// 1. 校验多 IP/CIDR 规范化（支持中英文逗号、分号、空格、换行及去重）
+	norm, err := NormalizeSourceCIDRs("10.100.129.115/32，172.31.12.49\n10.42.3.163/32; 10.100.129.115/32 10.0.0.5/24")
+	if err != nil || norm == nil {
+		t.Fatalf("unexpected error normalizing multi source CIDRs: norm=%v err=%v", norm, err)
+	}
+	wantNorm := "10.100.129.115/32,172.31.12.49,10.42.3.163/32,10.0.0.0/24"
+	if *norm != wantNorm {
+		t.Fatalf("got normalized=%q want=%q", *norm, wantNorm)
+	}
+
+	// 包含 0.0.0.0/0 或 any 时视为全部来源（nil）
+	if anyRes, err := NormalizeSourceCIDRs("10.0.0.1, 0.0.0.0/0"); err != nil || anyRes != nil {
+		t.Fatalf("expected nil for 0.0.0.0/0 wildcard, got %v err=%v", anyRes, err)
+	}
+
+	// 2. 校验非法 IP 会被拒绝
+	if _, err := NormalizeSourceCIDRs("10.100.129.115, 999.1.1.1"); err == nil {
+		t.Fatalf("expected error for invalid IP in multi-source list")
+	}
+
+	// 3. 校验多来源 IP 在 input & both 方向下会展开为多条独立 iptables -s 规则
+	m := &Manager{
+		inputChain:       "IPT_FWD_INPUT",
+		preroutingChain:  "IPT_FWD_PREROUTING",
+		dnatChain:        "IPT_FWD_DNAT",
+		postroutingChain: "IPT_FWD_POSTROUTING",
+		forwardChain:     "IPT_FWD_FORWARD",
+		fwdAllowChain:    "IPT_FWD_FWD_ALLOW",
+	}
+	fwRules := []*model.FirewallRule{
+		{
+			ID: 9, Name: "多节点内网放行", Action: "ACCEPT", Direction: "both", Protocol: "all",
+			SourceCIDR: norm, Priority: 10, Enabled: true,
+		},
+	}
+	inCmds, preCmds, fwdCmds := m.BuildFirewallCommands(fwRules, nil)
+	join := func(cmds [][]string) string {
+		var lines []string
+		for _, c := range cmds {
+			lines = append(lines, strings.Join(c, " "))
+		}
+		return strings.Join(lines, "\n")
+	}
+	inJoined, preJoined, fwdJoined := join(inCmds), join(preCmds), join(fwdCmds)
+	for _, ip := range []string{"10.100.129.115/32", "172.31.12.49", "10.42.3.163/32", "10.0.0.0/24"} {
+		if !strings.Contains(inJoined, "-s "+ip+" -m comment --comment ipt_fw_9 -j ACCEPT") {
+			t.Fatalf("missing INPUT rule for %s:\n%s", ip, inJoined)
+		}
+		if !strings.Contains(preJoined, "-s "+ip+" -m comment --comment ipt_fw_9 -j IPT_FWD_DNAT") {
+			t.Fatalf("missing PREROUTING rule for %s:\n%s", ip, preJoined)
+		}
+		if !strings.Contains(fwdJoined, "-s "+ip+" -m comment --comment ipt_fw_9 -j ACCEPT") {
+			t.Fatalf("missing FORWARD rule for %s:\n%s", ip, fwdJoined)
+		}
+	}
+}

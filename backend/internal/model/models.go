@@ -106,7 +106,7 @@ type FirewallRule struct {
 	Direction   string    `json:"direction"`    // input, forward, both
 	Protocol    string    `json:"protocol"`     // tcp, udp, tcp+udp, icmp, all
 	Port        *string   `json:"port"`         // e.g. "3306", "8000:8080", "80,443", or nil (all)
-	SourceCIDR  *string   `json:"source_cidr"`  // e.g. "1.2.3.4", "10.0.0.0/8", or nil (0.0.0.0/0)
+	SourceCIDR  *string   `json:"source_cidr"`  // e.g. "1.2.3.4,10.0.0.0/8", or nil (0.0.0.0/0)
 	InInterface *string   `json:"in_interface"` // e.g. "eth0", or nil (all)
 	Priority    int       `json:"priority"`     // lower value = higher priority
 	Enabled     bool      `json:"enabled"`

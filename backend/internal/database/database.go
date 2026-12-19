@@ -375,7 +375,7 @@ func migrateMySQLTablesOn(db *sql.DB, snap config.ConfigSnapshot) error {
 			direction VARCHAR(16) NOT NULL DEFAULT 'input',
 			protocol VARCHAR(16) NOT NULL DEFAULT 'tcp',
 			port VARCHAR(128) DEFAULT NULL,
-			source_cidr VARCHAR(64) DEFAULT NULL,
+			source_cidr VARCHAR(1024) DEFAULT NULL,
 			in_interface VARCHAR(32) DEFAULT NULL,
 			priority INT NOT NULL DEFAULT 10,
 			enabled TINYINT(1) NOT NULL DEFAULT 1,
@@ -399,6 +399,17 @@ func migrateMySQLTablesOn(db *sql.DB, snap config.ConfigSnapshot) error {
 		if _, err := db.Exec(`ALTER TABLE forward_rules ADD COLUMN whitelist_ips VARCHAR(512) DEFAULT NULL AFTER snat_ip`); err != nil {
 			return err
 		}
+	}
+
+	// 平滑升级已有数据库：若 firewall_rules.source_cidr 长度小于 1024，自动扩容以支持多 IP/CIDR
+	var srcMaxLen sql.NullInt64
+	if err := db.QueryRow(
+		`SELECT CHARACTER_MAXIMUM_LENGTH FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'firewall_rules' AND COLUMN_NAME = 'source_cidr'`,
+	).Scan(&srcMaxLen); err == nil && srcMaxLen.Valid && srcMaxLen.Int64 < 1024 {
+		if _, err := db.Exec(`ALTER TABLE firewall_rules MODIFY COLUMN source_cidr VARCHAR(1024) DEFAULT NULL`); err != nil {
+			return err
+		}
+		log.Printf("已自动将 firewall_rules.source_cidr 扩容至 VARCHAR(1024) 以支持多 IP/CIDR")
 	}
 
 	var count int
