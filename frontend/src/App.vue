@@ -80,13 +80,13 @@
               <span class="badge badge-blue">实时生效</span>
             </div>
             <div class="stat-main">
-              <span class="stat-number">{{ status.enabled_rules }} / {{ status.total_rules }}</span>
+              <span class="stat-number">{{ ruleSummary.enabled_rules }} / {{ ruleSummary.total_rules }}</span>
               <span class="stat-unit">已启用 / 总规则</span>
             </div>
           </div>
           <div class="stat-footer">
             <span class="stat-footer-text">
-              防火墙规则: <strong style="color:var(--text);">{{ status.enabled_firewall_rules }} / {{ status.total_firewall_rules }}</strong>
+              防火墙规则: <strong style="color:var(--text);">{{ firewallSummary.enabled }} / {{ firewallSummary.total }}</strong>
             </span>
             <button class="btn btn-outline btn-sm" style="padding: 3px 9px;" :disabled="testingDb" @click="testDbConnection">
               {{ testingDb ? "检测中..." : "测试数据库连接" }}
@@ -104,7 +104,7 @@
               </span>
             </div>
             <div class="stat-main">
-              <span class="stat-number">{{ status.domain_rules }}</span>
+              <span class="stat-number">{{ ruleSummary.domain_rules }}</span>
               <span class="stat-unit">条动态域名规则</span>
             </div>
           </div>
@@ -242,6 +242,7 @@
                     </div>
                     <div class="mono" style="font-size:11.5px;color:var(--text-muted);margin-top:4px;white-space:nowrap;">
                       本机 SNAT: <span style="color:#cbd5e1;">{{ r.snat_ip || r.effective_snat_ip || status.iptables.default_snat_ip || "-" }}</span>
+                      <span v-if="!r.snat_ip" style="color:#64748b;margin-left:3px;">(自动)</span>
                     </div>
                     <div style="margin-top:4px;">
                       <span
@@ -426,7 +427,7 @@
               所有规则隔离在专用链 (IPT_FWD_INPUT / IPT_FWD_PREROUTING / IPT_FWD_DNAT / IPT_FWD_POSTROUTING / IPT_FWD_FORWARD / IPT_FWD_FWD_ALLOW) 中统一管理
             </div>
           </div>
-          <button class="btn btn-outline btn-sm" @click="loadSystemStatus">刷新预览</button>
+          <button class="btn btn-outline btn-sm" @click="loadSystemStatus(true)">刷新预览</button>
         </div>
         <div class="code-box">{{ status.iptables.commands_preview || "# 暂无启用规则" }}</div>
       </div>
@@ -550,7 +551,7 @@
           <div class="form-row">
             <div class="form-group">
               <label class="form-label">协议 *</label>
-              <select v-model="firewallForm.protocol" class="form-control">
+              <select v-model="firewallForm.protocol" class="form-control" @change="onFirewallProtoChange">
                 <option value="tcp">TCP</option>
                 <option value="udp">UDP</option>
                 <option value="tcp+udp">TCP + UDP</option>
@@ -728,7 +729,46 @@ const status = reactive({
 const rules = ref([]);
 const rulesLoaded = ref(false);
 const firewallRules = ref([]);
+const firewallLoaded = ref(false);
 const dnsLogs = ref([]);
+
+const ruleSummary = computed(() => {
+  if (!rulesLoaded.value) {
+    return {
+      total_rules: status.total_rules,
+      enabled_rules: status.enabled_rules,
+      domain_rules: status.domain_rules,
+    };
+  }
+  let enabled = 0;
+  let domains = 0;
+  for (const r of rules.value) {
+    if (r.enabled) enabled++;
+    if (r.is_domain) domains++;
+  }
+  return {
+    total_rules: rules.value.length,
+    enabled_rules: enabled,
+    domain_rules: domains,
+  };
+});
+
+const firewallSummary = computed(() => {
+  if (!firewallLoaded.value) {
+    return {
+      total: status.total_firewall_rules,
+      enabled: status.enabled_firewall_rules,
+    };
+  }
+  let enabled = 0;
+  for (const f of firewallRules.value) {
+    if (f.enabled) enabled++;
+  }
+  return {
+    total: firewallRules.value.length,
+    enabled,
+  };
+});
 
 // 顶部总览卡片直接基于当前规则列表同一帧实时聚合，确保与下方规则明细 100% 严格一致
 const trafficSummary = computed(() => {
@@ -866,7 +906,7 @@ function switchTab(tab) {
   } else if (tab === "logs") {
     loadDnsLogs();
   } else if (tab === "preview") {
-    loadSystemStatus();
+    loadSystemStatus(true);
   }
 }
 
@@ -910,6 +950,7 @@ function handleLogout(notify = true) {
   clearAuthStorage();
   isLoggedIn.value = false;
   rulesLoaded.value = false;
+  firewallLoaded.value = false;
   showRuleModal.value = false;
   showFirewallModal.value = false;
   showIntervalModal.value = false;
@@ -919,10 +960,12 @@ function handleLogout(notify = true) {
 
 setUnauthorizedHandler(() => handleLogout(false));
 
-async function loadSystemStatus() {
+async function loadSystemStatus(includePreview = false) {
   if (!isLoggedIn.value) return;
   try {
-    const st = await apiRequest("/api/status");
+    const needPreview = includePreview || activeTab.value === "preview";
+    const path = needPreview ? "/api/status?include_preview=1" : "/api/status";
+    const st = await apiRequest(path);
     Object.assign(status, st);
   } catch (err) {
     console.error(err);
@@ -943,6 +986,7 @@ async function loadFirewallRules() {
   if (!isLoggedIn.value) return;
   try {
     firewallRules.value = await apiRequest("/api/firewall/rules");
+    firewallLoaded.value = true;
   } catch (err) {
     console.error(err);
   }
@@ -1067,6 +1111,12 @@ async function deleteRule(r) {
 function onFirewallActionChange() {
   if (!firewallForm.id) {
     firewallForm.priority = firewallForm.action === "ACCEPT" ? 10 : 5;
+  }
+}
+
+function onFirewallProtoChange() {
+  if (firewallForm.protocol === "all" || firewallForm.protocol === "icmp") {
+    firewallForm.port = "";
   }
 }
 

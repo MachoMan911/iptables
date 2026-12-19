@@ -299,6 +299,7 @@ type Manager struct {
 	fwdAllowChain    string
 	acctChain        string
 	mangleAcctOK     bool
+	supportsWaitFlag bool
 	isLinux          bool
 	isMacOS          bool
 	iptablesBin      string
@@ -365,6 +366,15 @@ func (m *Manager) ReloadConfig() {
 	// 仅在未显式配置 dry_run: true 且无法直接调用 Linux iptables 时启用原生转发器
 	nativeRelay := !cfgDryRun && effDryRun
 
+	waitOK := false
+	if isLinux && !effDryRun && iptBin != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := exec.CommandContext(ctx, iptBin, "-w", "-L", "-n").Run(); err == nil {
+			waitOK = true
+		}
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.inputChain = prefix + "_INPUT"
@@ -374,6 +384,7 @@ func (m *Manager) ReloadConfig() {
 	m.forwardChain = prefix + "_FORWARD"
 	m.fwdAllowChain = prefix + "_FWD_ALLOW"
 	m.acctChain = prefix + "_ACCT"
+	m.supportsWaitFlag = waitOK
 	m.isLinux = isLinux
 	m.isMacOS = isMac
 	m.iptablesBin = iptBin
@@ -387,7 +398,15 @@ func (m *Manager) runCmd(args ...string) (string, error) {
 		log.Printf("[IPTABLES-SYNC] iptables %s", strings.Join(args, " "))
 		return "", nil
 	}
-	cmd := exec.Command(m.iptablesBin, args...)
+	finalArgs := args
+	if m.supportsWaitFlag {
+		finalArgs = make([]string, 0, len(args)+1)
+		finalArgs = append(finalArgs, "-w")
+		finalArgs = append(finalArgs, args...)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, m.iptablesBin, finalArgs...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return string(out), fmt.Errorf("iptables %s 失败: %v (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
@@ -1740,6 +1759,39 @@ func (m *Manager) GetRuleSpeed(ruleID int) (float64, float64) {
 	return sp[0], sp[1]
 }
 
+// PurgeRuleConntrack 主动清理指定旧规则/已删除规则对应的陈旧 DNAT conntrack 流（解决删除规则或修改监听端口/协议后的 UDP 粘滞）
+func (m *Manager) PurgeRuleConntrack(oldRule *model.ForwardRule) {
+	if oldRule == nil {
+		return
+	}
+	m.mu.Lock()
+	isLinuxLive := m.isLinux && !m.effectiveDryRun
+	m.mu.Unlock()
+	if !isLinuxLive {
+		return
+	}
+	cp := *oldRule
+	cp.Enabled = false
+	purgeStaleConntrackFlows([]*model.ForwardRule{&cp})
+}
+
+// ResetRuleCounterBaseline 在清零单条规则累计流量时同步重置内存采样基线，防止清零前的未采样增量被下一轮采样回写
+func (m *Manager) ResetRuleCounterBaseline(ruleID int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ruleSpeeds[ruleID] = [2]float64{0, 0}
+	if m.effectiveDryRun {
+		if c, ok := m.relayCounters[ruleID]; ok {
+			m.lastChainCounters[ruleID] = [2]int64{c.loadUp(), c.loadDown()}
+		} else {
+			m.lastChainCounters[ruleID] = [2]int64{0, 0}
+		}
+		return
+	}
+	counters := m.readRuleCounters()
+	m.lastChainCounters[ruleID] = counters[ruleID]
+}
+
 // GetAllRuleSpeeds 原子获取同一采样周期内全部规则的上下行速率快照，避免多条规则或总览与明细出现跨周期不一致
 func (m *Manager) GetAllRuleSpeeds() map[int][2]float64 {
 	m.mu.Lock()
@@ -1758,6 +1810,14 @@ func (m *Manager) GetHostTraffic() (upSpeed, downSpeed float64, upBytes, downByt
 }
 
 func (m *Manager) GetStatus(activeRules []*model.ForwardRule, fwRules ...[]*model.FirewallRule) map[string]interface{} {
+	var allFwRules []*model.FirewallRule
+	if len(fwRules) > 0 {
+		allFwRules = fwRules[0]
+	}
+	return m.GetStatusWithOptions(activeRules, allFwRules, false)
+}
+
+func (m *Manager) GetStatusWithOptions(activeRules []*model.ForwardRule, allFwRules []*model.FirewallRule, includeLiveCounters bool) map[string]interface{} {
 	m.mu.Lock()
 	inChain := m.inputChain
 	preChain := m.preroutingChain
@@ -1771,11 +1831,6 @@ func (m *Manager) GetStatus(activeRules []*model.ForwardRule, fwRules ...[]*mode
 	isLinux := m.isLinux
 	isMacOS := m.isMacOS
 	m.mu.Unlock()
-
-	var allFwRules []*model.FirewallRule
-	if len(fwRules) > 0 {
-		allFwRules = fwRules[0]
-	}
 
 	nics := GetLocalNicIPs()
 	defaultSnat := GetLocalSnatIP("")
@@ -1825,19 +1880,32 @@ func (m *Manager) GetStatus(activeRules []*model.ForwardRule, fwRules ...[]*mode
 		}
 	}
 
-	// Linux 实机运行时附加内核实时计数器快照，方便核验流量命中与防火墙拦截情况
-	if isLinux && !effDryRun {
-		preview = append(preview, "\n# ==================== 内核实时命中计数器快照 ====================")
+	// 仅在预览页请求时附加 Linux 内核实时计数器快照（加锁避免与 SyncAll 并发或读到半刷新的链）
+	if includeLiveCounters && isLinux && !effDryRun {
+		m.mu.Lock()
+		var acctOut, fwdOut, inOut string
 		if includeAcct {
-			if out, err := m.runCmd("-t", "mangle", "-L", acctChain, "-n", "-v"); err == nil && strings.TrimSpace(out) != "" {
-				preview = append(preview, "# [mangle/"+acctChain+"]\n"+strings.TrimSpace(out))
+			if out, err := m.runCmd("-t", "mangle", "-L", acctChain, "-n", "-v"); err == nil {
+				acctOut = strings.TrimSpace(out)
 			}
 		}
-		if out, err := m.runCmd("-t", "filter", "-L", fwdAllow, "-n", "-v"); err == nil && strings.TrimSpace(out) != "" {
-			preview = append(preview, "\n# [filter/"+fwdAllow+"]\n"+strings.TrimSpace(out))
+		if out, err := m.runCmd("-t", "filter", "-L", fwdAllow, "-n", "-v"); err == nil {
+			fwdOut = strings.TrimSpace(out)
 		}
-		if out, err := m.runCmd("-t", "filter", "-L", inChain, "-n", "-v"); err == nil && strings.TrimSpace(out) != "" {
-			preview = append(preview, "\n# [filter/"+inChain+"]\n"+strings.TrimSpace(out))
+		if out, err := m.runCmd("-t", "filter", "-L", inChain, "-n", "-v"); err == nil {
+			inOut = strings.TrimSpace(out)
+		}
+		m.mu.Unlock()
+
+		preview = append(preview, "\n# ==================== 内核实时命中计数器快照 ====================")
+		if acctOut != "" {
+			preview = append(preview, "# [mangle/"+acctChain+"]\n"+acctOut)
+		}
+		if fwdOut != "" {
+			preview = append(preview, "\n# [filter/"+fwdAllow+"]\n"+fwdOut)
+		}
+		if inOut != "" {
+			preview = append(preview, "\n# [filter/"+inChain+"]\n"+inOut)
 		}
 	}
 

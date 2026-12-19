@@ -401,6 +401,7 @@ func NewRouter() http.Handler {
 		}
 		connected, latencyMs, msg := database.DB.TestConnection()
 		if connected {
+			iptables.Mgr.ReloadConfig()
 			if rules, err := database.DB.ListRules(); err == nil {
 				if _, err := iptables.Mgr.SyncAllRules(rules); err != nil {
 					log.Printf("切换数据库后同步转发规则失败: %v", err)
@@ -456,7 +457,8 @@ func NewRouter() http.Handler {
 			}
 		}
 
-		iptStatus := iptables.Mgr.GetStatus(activeList, fwRules)
+		includePreview := r.URL.Query().Get("include_preview") == "1" || r.URL.Query().Get("include_preview") == "true"
+		iptStatus := iptables.Mgr.GetStatusWithOptions(activeList, fwRules, includePreview)
 		hostUpSpeed, hostDownSpeed, hostUpBytes, hostDownBytes := iptables.Mgr.GetHostTraffic()
 		dnsRunning, dnsInterval, dnsLastRun := dns.GlobalWatcher.Status()
 
@@ -694,6 +696,7 @@ func NewRouter() http.Handler {
 				writeError(w, http.StatusInternalServerError, fmt.Sprintf("清零流量失败: %v", err))
 				return
 			}
+			iptables.Mgr.ResetRuleCounterBaseline(rule.ID)
 			rule.UpBytes = 0
 			rule.DownBytes = 0
 			writeJSON(w, http.StatusOK, enrichRule(rule))
@@ -774,6 +777,16 @@ func NewRouter() http.Handler {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return
 			}
+			oldRuleSnapshot := *rule
+			if rule.ResolvedIP != nil {
+				oldIPCopy := *rule.ResolvedIP
+				oldRuleSnapshot.ResolvedIP = &oldIPCopy
+			}
+			if rule.SnatIP != nil {
+				oldSnatCopy := *rule.SnatIP
+				oldRuleSnapshot.SnatIP = &oldSnatCopy
+			}
+
 			isDomain := !iptables.IsIPv4Address(targetHost)
 			now := time.Now()
 			oldIP := ""
@@ -832,12 +845,21 @@ func NewRouter() http.Handler {
 					return
 				}
 			}
+			// 若监听端口或协议发生变更，额外清理旧监听端口上残留的 DNAT conntrack 流
+			if oldRuleSnapshot.ListenPort != rule.ListenPort || oldRuleSnapshot.Protocol != rule.Protocol {
+				iptables.Mgr.PurgeRuleConntrack(&oldRuleSnapshot)
+			}
 			writeJSON(w, http.StatusOK, enrichRule(rule))
 			return
 		}
 
 		// DELETE /api/rules/{id}
 		if len(parts) == 1 && r.Method == http.MethodDelete {
+			deletedRuleSnapshot := *rule
+			if rule.ResolvedIP != nil {
+				ipCopy := *rule.ResolvedIP
+				deletedRuleSnapshot.ResolvedIP = &ipCopy
+			}
 			if err := database.DB.DeleteRule(ruleID); err != nil {
 				writeError(w, http.StatusInternalServerError, fmt.Sprintf("删除规则失败: %v", err))
 				return
@@ -848,6 +870,7 @@ func NewRouter() http.Handler {
 					return
 				}
 			}
+			iptables.Mgr.PurgeRuleConntrack(&deletedRuleSnapshot)
 			writeJSON(w, http.StatusOK, map[string]string{"message": "规则已删除并从转发引擎中移除"})
 			return
 		}
