@@ -60,17 +60,17 @@ CREATE TABLE IF NOT EXISTS `dns_change_logs` (
     INDEX `idx_created_at` (`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='域名IP变更及自动更新日志表';
 
--- 4. 防火墙访问控制规则表（接管本机入站 INPUT 与转发通道 FORWARD 的禁止/放行规则）
+-- 4. 防火墙访问控制规则表（默认全部禁止 + 白名单放行，接管本机入站 INPUT 与转发通道 FORWARD）
 CREATE TABLE IF NOT EXISTS `firewall_rules` (
     `id` INT AUTO_INCREMENT PRIMARY KEY,
     `name` VARCHAR(128) NOT NULL COMMENT '规则名称/备注',
-    `action` VARCHAR(16) NOT NULL DEFAULT 'DROP' COMMENT '动作: DROP(禁止), REJECT(拒绝), ACCEPT(白名单放行)',
+    `action` VARCHAR(16) NOT NULL DEFAULT 'ACCEPT' COMMENT '动作: ACCEPT(白名单放行), DROP(禁止), REJECT(拒绝)',
     `direction` VARCHAR(16) NOT NULL DEFAULT 'input' COMMENT '作用范围: input(本机入站), forward(转发通道), both(全局)',
     `protocol` VARCHAR(16) NOT NULL DEFAULT 'tcp' COMMENT '协议: tcp, udp, tcp+udp, icmp, all',
     `port` VARCHAR(128) DEFAULT NULL COMMENT '目标端口(支持单端口/范围8000:8080/多端口80,443,留空表示全部端口)',
     `source_cidr` VARCHAR(64) DEFAULT NULL COMMENT '来源IP或CIDR网段(留空表示0.0.0.0/0全部来源)',
     `in_interface` VARCHAR(32) DEFAULT NULL COMMENT '入站网卡(如eth0,留空表示全部网卡)',
-    `priority` INT NOT NULL DEFAULT 100 COMMENT '匹配优先级(数字越小越优先,如白名单10,禁止规则100)',
+    `priority` INT NOT NULL DEFAULT 10 COMMENT '匹配优先级(数字越小越优先,如黑名单特例5,白名单10)',
     `enabled` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否启用: 1启用, 0停用',
     `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,

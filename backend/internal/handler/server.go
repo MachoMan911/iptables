@@ -70,6 +70,13 @@ func requireAuth(next func(w http.ResponseWriter, r *http.Request, user *model.U
 
 func enrichRule(r *model.ForwardRule) *model.ForwardRule {
 	r.TotalBytes = r.UpBytes + r.DownBytes
+	if r.SnatIP != nil && strings.TrimSpace(*r.SnatIP) != "" {
+		r.EffectiveSnatIP = strings.TrimSpace(*r.SnatIP)
+	} else if r.ResolvedIP != nil && *r.ResolvedIP != "" {
+		r.EffectiveSnatIP = iptables.GetLocalSnatIP(*r.ResolvedIP)
+	} else {
+		r.EffectiveSnatIP = iptables.GetLocalSnatIP("")
+	}
 	if r.Enabled {
 		uSp, dSp := iptables.Mgr.GetRuleSpeed(r.ID)
 		r.UpSpeed = uSp
@@ -134,8 +141,11 @@ func validateFirewallRuleMutation(req *model.FirewallRuleMutationRequest) (*mode
 		return nil, fmt.Errorf("规则名称长度不能超过 128 个字符")
 	}
 	action := strings.ToUpper(strings.TrimSpace(req.Action))
+	if action == "" {
+		action = "ACCEPT"
+	}
 	if action != "DROP" && action != "REJECT" && action != "ACCEPT" {
-		return nil, fmt.Errorf("动作仅支持 DROP（禁止）、REJECT（拒绝）或 ACCEPT（白名单放行）")
+		return nil, fmt.Errorf("动作仅支持 ACCEPT（白名单放行）、DROP（禁止）或 REJECT（拒绝）")
 	}
 	dir := strings.ToLower(strings.TrimSpace(req.Direction))
 	if dir == "" {
@@ -180,7 +190,7 @@ func validateFirewallRuleMutation(req *model.FirewallRuleMutationRequest) (*mode
 		if action == "ACCEPT" {
 			priority = 10
 		} else {
-			priority = 100
+			priority = 5
 		}
 	}
 	if priority < 1 || priority > 9999 {

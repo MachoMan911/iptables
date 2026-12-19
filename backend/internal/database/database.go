@@ -8,7 +8,11 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -122,7 +126,7 @@ func (s *Store) initLocked() error {
 		conn.SetMaxIdleConns(10)
 		conn.SetConnMaxLifetime(time.Hour)
 		if err := conn.Ping(); err == nil {
-			if err := migrateMySQLTablesOn(conn, snap.Auth); err != nil {
+			if err := migrateMySQLTablesOn(conn, snap); err != nil {
 				log.Printf("MySQL 表结构初始化失败，将回退至本地存储: %v", err)
 				_ = conn.Close()
 			} else {
@@ -146,7 +150,177 @@ func (s *Store) initLocked() error {
 	return nil
 }
 
-func migrateMySQLTablesOn(db *sql.DB, authCfg config.AuthConfig) error {
+var (
+	sshdPortRe    = regexp.MustCompile(`(?i)^\s*Port\s+(\d+)\b`)
+	nginxListenRe = regexp.MustCompile(`(?i)^\s*listen\s+(?:\[::\]:|(?:\d{1,3}\.){3}\d{1,3}:)?(\d+)\b`)
+	nginxIncRe    = regexp.MustCompile(`(?i)^\s*include\s+([^;\s]+)\s*;`)
+)
+
+func detectSSHWhitelistPort() string {
+	portsMap := make(map[int]bool)
+	if runtime.GOOS == "linux" {
+		files := []string{"/etc/ssh/sshd_config"}
+		if extra, err := filepath.Glob("/etc/ssh/sshd_config.d/*.conf"); err == nil {
+			files = append(files, extra...)
+		}
+		for _, f := range files {
+			data, err := os.ReadFile(f)
+			if err != nil {
+				continue
+			}
+			for _, line := range strings.Split(string(data), "\n") {
+				trimmed := strings.TrimSpace(line)
+				if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+					continue
+				}
+				if m := sshdPortRe.FindStringSubmatch(trimmed); len(m) == 2 {
+					if p, err := strconv.Atoi(m[1]); err == nil && p >= 1 && p <= 65535 {
+						portsMap[p] = true
+					}
+				}
+			}
+		}
+	}
+	if len(portsMap) == 0 {
+		return "22"
+	}
+	var ports []int
+	for p := range portsMap {
+		ports = append(ports, p)
+	}
+	sort.Ints(ports)
+	var strs []string
+	for _, p := range ports {
+		strs = append(strs, strconv.Itoa(p))
+		if len(strs) >= 10 {
+			break
+		}
+	}
+	return strings.Join(strs, ",")
+}
+
+func detectWebPanelWhitelistPorts(serverPort int) string {
+	portsMap := map[int]bool{80: true, 443: true}
+	matchedVhost := false
+
+	if runtime.GOOS == "linux" {
+		confDirs := []string{
+			"/etc/nginx/conf.d",
+			"/etc/nginx/sites-enabled",
+			"/www/server/panel/vhost/nginx",
+			"/usr/local/nginx/conf/vhost",
+			"/usr/local/nginx/conf/conf.d",
+		}
+		proxyNeedle1 := fmt.Sprintf("127.0.0.1:%d", serverPort)
+		proxyNeedle2 := fmt.Sprintf("localhost:%d", serverPort)
+
+		matchesService := func(content string) bool {
+			lower := strings.ToLower(content)
+			return strings.Contains(lower, "wallfacer") ||
+				(serverPort > 0 && (strings.Contains(content, proxyNeedle1) || strings.Contains(content, proxyNeedle2)))
+		}
+
+		for _, dir := range confDirs {
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				continue
+			}
+			for _, ent := range entries {
+				if ent.IsDir() {
+					continue
+				}
+				cfPath := filepath.Join(dir, ent.Name())
+				raw, err := os.ReadFile(cfPath)
+				if err != nil {
+					continue
+				}
+				content := string(raw)
+				hit := matchesService(content)
+				if !hit {
+					for _, line := range strings.Split(content, "\n") {
+						if m := nginxIncRe.FindStringSubmatch(line); len(m) == 2 && strings.Contains(strings.ToLower(m[1]), "proxy") {
+							incFiles, _ := filepath.Glob(m[1])
+							for _, incF := range incFiles {
+								if incRaw, err := os.ReadFile(incF); err == nil && matchesService(string(incRaw)) {
+									hit = true
+									break
+								}
+							}
+						}
+						if hit {
+							break
+						}
+					}
+				}
+				if hit {
+					matchedVhost = true
+					for _, line := range strings.Split(content, "\n") {
+						trimmed := strings.TrimSpace(line)
+						if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+							continue
+						}
+						if m := nginxListenRe.FindStringSubmatch(trimmed); len(m) == 2 {
+							if p, err := strconv.Atoi(m[1]); err == nil && p >= 1 && p <= 65535 {
+								portsMap[p] = true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if !matchedVhost && serverPort >= 1 && serverPort <= 65535 {
+		portsMap[serverPort] = true
+	}
+
+	var ports []int
+	for p := range portsMap {
+		ports = append(ports, p)
+	}
+	sort.Ints(ports)
+	var strs []string
+	for _, p := range ports {
+		strs = append(strs, strconv.Itoa(p))
+		if len(strs) >= 15 {
+			break
+		}
+	}
+	return strings.Join(strs, ",")
+}
+
+func buildDefaultWhitelistRules(serverPort int) []*model.FirewallRule {
+	sshPort := detectSSHWhitelistPort()
+	webPorts := detectWebPanelWhitelistPorts(serverPort)
+	now := time.Now()
+	return []*model.FirewallRule{
+		{
+			Name:      "默认白名单-SSH 远程管理",
+			Action:    "ACCEPT",
+			Direction: "input",
+			Protocol:  "tcp",
+			Port:      &sshPort,
+			Priority:  10,
+			Enabled:   true,
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+		{
+			Name:      "默认白名单-Web 管理面板",
+			Action:    "ACCEPT",
+			Direction: "input",
+			Protocol:  "tcp",
+			Port:      &webPorts,
+			Priority:  10,
+			Enabled:   true,
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+	}
+}
+
+func migrateMySQLTablesOn(db *sql.DB, snap config.ConfigSnapshot) error {
+	authCfg := snap.Auth
 	tableSQLs := []string{
 		`CREATE TABLE IF NOT EXISTS users (
 			id INT AUTO_INCREMENT PRIMARY KEY,
@@ -197,13 +371,13 @@ func migrateMySQLTablesOn(db *sql.DB, authCfg config.AuthConfig) error {
 		`CREATE TABLE IF NOT EXISTS firewall_rules (
 			id INT AUTO_INCREMENT PRIMARY KEY,
 			name VARCHAR(128) NOT NULL,
-			action VARCHAR(16) NOT NULL DEFAULT 'DROP',
+			action VARCHAR(16) NOT NULL DEFAULT 'ACCEPT',
 			direction VARCHAR(16) NOT NULL DEFAULT 'input',
 			protocol VARCHAR(16) NOT NULL DEFAULT 'tcp',
 			port VARCHAR(128) DEFAULT NULL,
 			source_cidr VARCHAR(64) DEFAULT NULL,
 			in_interface VARCHAR(32) DEFAULT NULL,
-			priority INT NOT NULL DEFAULT 100,
+			priority INT NOT NULL DEFAULT 10,
 			enabled TINYINT(1) NOT NULL DEFAULT 1,
 			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -242,6 +416,19 @@ func migrateMySQLTablesOn(db *sql.DB, authCfg config.AuthConfig) error {
 	}
 	// 重启程序自动清零所有账号的登录失败计数与锁定状态
 	_, _ = db.Exec("UPDATE users SET failed_attempts = 0, locked_until = NULL")
+
+	// 默认全部禁止 + 白名单放行模式：首次初始化防火墙规则表为空时，自动写入 SSH 与 Web 面板基础白名单防止锁死
+	var fwCount int
+	if err := db.QueryRow("SELECT COUNT(*) FROM firewall_rules").Scan(&fwCount); err == nil && fwCount == 0 {
+		for _, r := range buildDefaultWhitelistRules(snap.Server.Port) {
+			_, _ = db.Exec(
+				`INSERT INTO firewall_rules (name, action, direction, protocol, port, source_cidr, in_interface, priority, enabled)
+				 VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+				r.Name, r.Action, r.Direction, r.Protocol, r.Port, r.Priority, r.Enabled,
+			)
+		}
+		log.Printf("防火墙处于默认全禁+白名单放行模式，已自动初始化 SSH/Web 基础管理白名单（可在后台自由编辑或限定来源 IP）")
+	}
 	return nil
 }
 
@@ -306,6 +493,14 @@ func (s *Store) loadFallbackLocked(snap config.ConfigSnapshot) {
 		}
 		needSave = true
 	}
+	if len(s.memFirewallRules) == 0 {
+		for _, r := range buildDefaultWhitelistRules(snap.Server.Port) {
+			r.ID = s.nextFirewallID
+			s.nextFirewallID++
+			s.memFirewallRules = append(s.memFirewallRules, r)
+		}
+		needSave = true
+	}
 	if needSave {
 		s.saveFallbackLocked()
 	}
@@ -353,7 +548,7 @@ func (s *Store) TestConnection() (bool, int64, string) {
 		}
 		return false, time.Since(start).Milliseconds(), "数据库连接测试未通过：无法连接至配置文件指定的 MySQL 服务（当前使用本地存储回退）"
 	}
-	if err := migrateMySQLTablesOn(conn, snap.Auth); err != nil {
+	if err := migrateMySQLTablesOn(conn, snap); err != nil {
 		_ = conn.Close()
 		log.Printf("测试数据库连接时表结构初始化失败: %v", err)
 		return false, time.Since(start).Milliseconds(), "已连通 MySQL 服务，但表结构初始化或权限校验失败，请检查数据库账号权限"

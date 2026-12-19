@@ -175,16 +175,35 @@ func TestBuildFirewallAndWhitelistCommands(t *testing.T) {
 	if idxAccept < 0 || idxDrop < 0 || idxAccept > idxDrop {
 		t.Fatalf("priority order wrong in IPT_FWD_INPUT:\n%s", inJoined)
 	}
-	// 验证转发白名单非白名单源丢弃规则已生成
+	// 验证转发白名单非白名单源丢弃规则与末尾默认全部禁止 (DROP) 规则已生成
 	if !strings.Contains(inJoined, "--dport 10080 -m comment --comment ipt_fwd_wl_drop_7 -j DROP") {
 		t.Fatalf("missing forward whitelist non-matching DROP in IPT_FWD_INPUT:\n%s", inJoined)
 	}
-	// 验证全局封禁在 PREROUTING 执行 RETURN，在 FORWARD 执行 DROP 且位于 IPT_FWD_FWD_ALLOW 之前
-	if !strings.Contains(preJoined, "-s 9.9.9.9 -m comment --comment ipt_fw_3 -j RETURN") {
-		t.Fatalf("missing PREROUTING RETURN guard for global DROP:\n%s", preJoined)
+	if !strings.HasSuffix(inJoined, "-t filter -A IPT_FWD_INPUT -m comment --comment ipt_fw_default_deny -j DROP") {
+		t.Fatalf("missing default-deny DROP at end of IPT_FWD_INPUT:\n%s", inJoined)
 	}
-	if !strings.Contains(fwdJoined, "-s 9.9.9.9 -m comment --comment ipt_fw_3 -j DROP") || !strings.HasSuffix(fwdJoined, "-t filter -A IPT_FWD_FORWARD -j IPT_FWD_FWD_ALLOW") {
+	// 验证全局封禁在 PREROUTING 执行 RETURN 且末尾跳转 IPT_FWD_DNAT 自动过白转发规则
+	if !strings.Contains(preJoined, "-s 9.9.9.9 -m comment --comment ipt_fw_3 -j RETURN") ||
+		!strings.HasSuffix(preJoined, "-t nat -A IPT_FWD_PREROUTING -j IPT_FWD_DNAT") {
+		t.Fatalf("unexpected PREROUTING guard chain:\n%s", preJoined)
+	}
+	// 验证 FORWARD 链：全局封禁 DROP -> 跳转 IPT_FWD_FWD_ALLOW 自动过白转发规则 -> RELATED,ESTABLISHED -> 默认全部禁止 DROP
+	if !strings.Contains(fwdJoined, "-s 9.9.9.9 -m comment --comment ipt_fw_3 -j DROP") ||
+		!strings.Contains(fwdJoined, "-t filter -A IPT_FWD_FORWARD -j IPT_FWD_FWD_ALLOW") ||
+		!strings.HasSuffix(fwdJoined, "-t filter -A IPT_FWD_FORWARD -m comment --comment ipt_fw_fwd_default_deny -j DROP") {
 		t.Fatalf("unexpected FORWARD guard chain:\n%s", fwdJoined)
+	}
+
+	// 验证即使防火墙规则为空，IPT_FWD_INPUT 和 IPT_FWD_FORWARD 依然执行默认全部禁止 + 转发规则自动过白
+	emptyIn, emptyPre, emptyFwd := m.BuildFirewallCommands(nil, nil)
+	if len(emptyIn) != 3 || !strings.Contains(strings.Join(emptyIn[2], " "), "ipt_fw_default_deny -j DROP") {
+		t.Fatalf("empty firewall rules should still enforce INPUT default-deny: %v", emptyIn)
+	}
+	if len(emptyPre) != 1 || strings.Join(emptyPre[0], " ") != "-t nat -A IPT_FWD_PREROUTING -j IPT_FWD_DNAT" {
+		t.Fatalf("empty firewall rules should jump PREROUTING to DNAT: %v", emptyPre)
+	}
+	if len(emptyFwd) != 3 || !strings.Contains(strings.Join(emptyFwd[2], " "), "ipt_fw_fwd_default_deny -j DROP") {
+		t.Fatalf("empty firewall rules should still enforce FORWARD default-deny: %v", emptyFwd)
 	}
 
 	// 验证转发规则白名单 DNAT & FWD_ALLOW
@@ -230,8 +249,8 @@ func TestMangleAcctCtprotoAndCompatFallback(t *testing.T) {
 	if strings.Contains(joined, "--ctorigdstport") {
 		t.Fatalf("unique target should not require --ctorigdstport:\n%s", joined)
 	}
-	if !strings.Contains(joined, "-t mangle -A IPT_FWD_ACCT -p udp -d 10.64.11.2 --dport 19147 -m comment --comment ipt_fwd_up_1") ||
-		!strings.Contains(joined, "-t mangle -A IPT_FWD_ACCT -p udp -s 10.64.11.2 --sport 19147 -m comment --comment ipt_fwd_down_1") {
+	if !strings.Contains(joined, "-t mangle -A IPT_FWD_ACCT -p udp -d 10.64.11.2 --dport 19147 -m comment --comment ipt_fwd_up_1 -j RETURN") ||
+		!strings.Contains(joined, "-t mangle -A IPT_FWD_ACCT -p udp -s 10.64.11.2 --sport 19147 -m comment --comment ipt_fwd_down_1 -j RETURN") {
 		t.Fatalf("missing mangle accounting rules for TUN/WireGuard rule:\n%s", joined)
 	}
 
@@ -255,17 +274,25 @@ func TestMangleAcctCtprotoAndCompatFallback(t *testing.T) {
 		t.Fatalf("shared target missing --ctproto tcp alongside --ctorigdstport:\n%s", sJoined)
 	}
 
-	// 3. 验证 iptCounterRe 同时解析 mangle（无 target 列）和 filter ACCEPT 两种输出
-	sampleOutputs := []string{
-		"   781230 319246296            udp  --  *      *       0.0.0.0/0            10.64.11.2           udp dpt:19147 /* ipt_fwd_up_1 */",
+	// 3. 验证 iptCounterRe 同时解析 mangle RETURN / 无 target 列 和 filter ACCEPT，并验证双表计数器合并取最大值
+	sampleMangle := strings.Join([]string{
+		"Chain IPT_FWD_ACCT (1 references)",
+		"    pkts      bytes target     prot opt in     out     source               destination",
+		"   781230 319246296 RETURN     udp  --  *      *       0.0.0.0/0            10.64.11.2           udp dpt:19147 /* ipt_fwd_up_1 */",
 		"   797748 325142188            udp  --  *      *       10.64.11.2           0.0.0.0/0            udp spt:19147 /* ipt_fwd_down_1 */",
+	}, "\n")
+	sampleFilter := strings.Join([]string{
+		"Chain IPT_FWD_FWD_ALLOW (1 references)",
+		"    pkts      bytes target     prot opt in     out     source               destination",
 		"     1000    500000 ACCEPT     tcp  --  *      *       0.0.0.0/0            103.175.99.166       tcp dpt:8127 /* ipt_fwd_up_3 */",
+		"     2000    900000 ACCEPT     tcp  --  *      *       103.175.99.166       0.0.0.0/0            tcp spt:8127 /* ipt_fwd_down_3 */",
+	}, "\n")
+	merged := mergeRuleCounters(parseRuleCountersOutput(sampleMangle), parseRuleCountersOutput(sampleFilter))
+	if merged[1] != [2]int64{319246296, 325142188} {
+		t.Fatalf("unexpected rule #1 merged counters: %v", merged[1])
 	}
-	for _, line := range sampleOutputs {
-		m := iptCounterRe.FindStringSubmatch(strings.TrimSpace(line))
-		if len(m) != 5 {
-			t.Fatalf("iptCounterRe failed to match line: %s", line)
-		}
+	if merged[3] != [2]int64{500000, 900000} {
+		t.Fatalf("unexpected rule #3 merged counters: %v", merged[3])
 	}
 
 	// 4. 验证兼容降级函数能正确剥离 addrtype 与 --ctproto/--ctorigdstport

@@ -50,9 +50,10 @@ type ForwardRule struct {
 	TargetHost    string     `json:"target_host"`
 	TargetPort    int        `json:"target_port"`
 	IsDomain      bool       `json:"is_domain"`
-	ResolvedIP    *string    `json:"resolved_ip"`
-	SnatIP        *string    `json:"snat_ip"`
-	WhitelistIPs  *string    `json:"whitelist_ips"`
+	ResolvedIP      *string    `json:"resolved_ip"`
+	SnatIP          *string    `json:"snat_ip"`
+	EffectiveSnatIP string     `json:"effective_snat_ip"`
+	WhitelistIPs    *string    `json:"whitelist_ips"`
 	UpBytes       int64      `json:"up_bytes"`
 	DownBytes     int64      `json:"down_bytes"`
 	TotalBytes    int64      `json:"total_bytes"`

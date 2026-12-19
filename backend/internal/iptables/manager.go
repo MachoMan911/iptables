@@ -337,6 +337,18 @@ func NewManager() *Manager {
 	return m
 }
 
+func lookupIptablesBin() string {
+	if p, err := exec.LookPath("iptables"); err == nil && p != "" {
+		return p
+	}
+	for _, cand := range []string{"/usr/sbin/iptables", "/sbin/iptables", "/usr/bin/iptables"} {
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
 // ReloadConfig 根据已加载的 config.yaml 刷新链前缀与运行模式（必须在 main() 调用 config.Load 之后调用）
 func (m *Manager) ReloadConfig() {
 	snap := config.Snapshot()
@@ -344,7 +356,7 @@ func (m *Manager) ReloadConfig() {
 	if prefix == "" {
 		prefix = "IPT_FWD"
 	}
-	iptBin, _ := exec.LookPath("iptables")
+	iptBin := lookupIptablesBin()
 	sysOS := runtime.GOOS
 	isLinux := sysOS == "linux"
 	isMac := sysOS == "darwin"
@@ -667,61 +679,41 @@ func buildInputGuardCommands(inputSpecOutput, ufwInputSpecOutput, skipChain, pre
 	return cmds
 }
 
-func (m *Manager) ensureForwardJump() {
-	out, err := m.runCmd("-t", "filter", "-S", "FORWARD")
+// ensureTopJump 将自定义链稳定挂载在目标父链第 1 行（先插后删，无空窗且自动清理重复/错位跳转）
+func (m *Manager) ensureTopJump(table, parentChain, childChain string) bool {
+	out, err := m.runCmd("-t", table, "-S", parentChain)
 	if err != nil {
-		// 无法列出 FORWARD 时回退为追加到末尾（绝不再使用 -I FORWARD 1 抢占拦截规则）
-		if _, cerr := m.runCmd("-t", "filter", "-C", "FORWARD", "-j", m.forwardChain); cerr != nil {
-			_, _ = m.runCmd("-t", "filter", "-A", "FORWARD", "-j", m.forwardChain)
+		if _, cerr := m.runCmd("-t", table, "-C", parentChain, "-j", childChain); cerr != nil {
+			if _, ierr := m.runCmd("-t", table, "-I", parentChain, "1", "-j", childChain); ierr != nil {
+				return false
+			}
 		}
-		return
+		return true
 	}
-
-	alreadyCorrect, insertPos, oldIndices := computeForwardJumpPlan(out, m.forwardChain)
-	if alreadyCorrect {
-		return
-	}
-
-	if insertPos > 0 {
-		_, _ = m.runCmd("-t", "filter", "-I", "FORWARD", strconv.Itoa(insertPos), "-j", m.forwardChain)
-	} else {
-		_, _ = m.runCmd("-t", "filter", "-A", "FORWARD", "-j", m.forwardChain)
-	}
-	// 从大到小删除旧的错位跳转规则（如历史版本插入在 FORWARD 第 1 行的跳转）
-	for i := len(oldIndices) - 1; i >= 0; i-- {
-		_, _ = m.runCmd("-t", "filter", "-D", "FORWARD", strconv.Itoa(oldIndices[i]))
-	}
-}
-
-func (m *Manager) ensureInputJump() {
-	out, err := m.runCmd("-t", "filter", "-S", "INPUT")
-	if err != nil {
-		if _, cerr := m.runCmd("-t", "filter", "-C", "INPUT", "-j", m.inputChain); cerr != nil {
-			_, _ = m.runCmd("-t", "filter", "-I", "INPUT", "1", "-j", m.inputChain)
-		}
-		return
-	}
+	prefix := "-A " + parentChain + " "
 	var existing []int
 	idx := 0
 	for _, raw := range strings.Split(out, "\n") {
 		line := strings.TrimSpace(raw)
-		if !strings.HasPrefix(line, "-A INPUT ") {
+		if !strings.HasPrefix(line, prefix) {
 			continue
 		}
 		idx++
-		matchTokens, target, ok := parseChainRule(line, "INPUT")
-		if ok && target == m.inputChain && isCatchAllMatch(matchTokens) {
+		matchTokens, target, ok := parseChainRule(line, parentChain)
+		if ok && target == childChain && isCatchAllMatch(matchTokens) {
 			existing = append(existing, idx)
 		}
 	}
 	if len(existing) == 1 && existing[0] == 1 {
-		return
+		return true
 	}
-	// 先插到第 1 行，再删除旧的错位或重复跳转（先插后删，无空窗）
-	_, _ = m.runCmd("-t", "filter", "-I", "INPUT", "1", "-j", m.inputChain)
+	if _, ierr := m.runCmd("-t", table, "-I", parentChain, "1", "-j", childChain); ierr != nil {
+		return false
+	}
 	for i := len(existing) - 1; i >= 0; i-- {
-		_, _ = m.runCmd("-t", "filter", "-D", "INPUT", strconv.Itoa(existing[i]+1))
+		_, _ = m.runCmd("-t", table, "-D", parentChain, strconv.Itoa(existing[i]+1))
 	}
+	return true
 }
 
 func (m *Manager) ensureChains() {
@@ -735,30 +727,20 @@ func (m *Manager) ensureChains() {
 	_, _ = m.runCmd("-t", "filter", "-N", m.forwardChain)
 	_, _ = m.runCmd("-t", "filter", "-N", m.fwdAllowChain)
 
-	// 在 mangle/FORWARD 挂接纯计数链 IPT_FWD_ACCT：
-	// 1. 仅统计经过内核转发的流量（兼容 eth0、WireGuard/TUN 点对点网卡如 aaitr569 等全部虚拟网卡）
-	// 2. 不受 filter/FORWARD 中前置 RELATED,ESTABLISHED ACCEPT 规则短路影响，确保实时速率始终准确
+	// 在 mangle/FORWARD 第 1 行挂接纯计数链 IPT_FWD_ACCT（兼容 eth0、WireGuard/TUN 点对点网卡等全部网卡）
 	_, _ = m.runCmd("-t", "mangle", "-N", m.acctChain)
 	if _, err := m.runCmd("-t", "mangle", "-L", m.acctChain, "-n"); err == nil {
-		if _, cerr := m.runCmd("-t", "mangle", "-C", "FORWARD", "-j", m.acctChain); cerr != nil {
-			if _, ierr := m.runCmd("-t", "mangle", "-I", "FORWARD", "1", "-j", m.acctChain); ierr == nil {
-				m.mangleAcctOK = true
-			}
-		} else {
-			m.mangleAcctOK = true
-		}
+		m.mangleAcctOK = m.ensureTopJump("mangle", "FORWARD", m.acctChain)
 	} else {
 		m.mangleAcctOK = false
 	}
 
-	m.ensureInputJump()
-	if _, err := m.runCmd("-t", "nat", "-C", "PREROUTING", "-j", m.preroutingChain); err != nil {
-		_, _ = m.runCmd("-t", "nat", "-A", "PREROUTING", "-j", m.preroutingChain)
-	}
-	if _, err := m.runCmd("-t", "nat", "-C", "POSTROUTING", "-j", m.postroutingChain); err != nil {
-		_, _ = m.runCmd("-t", "nat", "-A", "POSTROUTING", "-j", m.postroutingChain)
-	}
-	m.ensureForwardJump()
+	// wallfacer 全面接管防火墙访问控制（默认全部禁止 + 白名单放行 + 转发规则自动过白）：
+	// 将自定义链统一挂载到各父链第 1 行，避免被宿主机遗留规则拦截或短路流量计数
+	m.ensureTopJump("filter", "INPUT", m.inputChain)
+	m.ensureTopJump("nat", "PREROUTING", m.preroutingChain)
+	m.ensureTopJump("nat", "POSTROUTING", m.postroutingChain)
+	m.ensureTopJump("filter", "FORWARD", m.forwardChain)
 }
 
 func expandProtocols(proto string) []string {
@@ -793,10 +775,10 @@ func buildFirewallMatchBase(fw *model.FirewallRule, proto string) []string {
 	return base
 }
 
-// BuildFirewallCommands 生成 wallfacer 防火墙控制规则：
-// - inputCmds: 写入 filter/IPT_FWD_INPUT（内置 lo 与 RELATED,ESTABLISHED 防自锁保护 + 本机入站规则 + 转发白名单非白名单源丢弃）
-// - preGuardCmds: 写入 nat/IPT_FWD_PREROUTING（转发通道禁止/放行规则，命中禁止时 -j RETURN 跳过 DNAT）
-// - fwdGuardCmds: 写入 filter/IPT_FWD_FORWARD（转发通道禁止/放行规则，放行统一跳转至 IPT_FWD_FWD_ALLOW 保留精确流量统计）
+// BuildFirewallCommands 生成 wallfacer 防火墙控制规则（默认全部禁止 + 白名单放行 + 转发规则自动过白）：
+// - inputCmds: 写入 filter/IPT_FWD_INPUT（内置 lo 与 RELATED,ESTABLISHED 防自锁保护 + 用户白名单/自定义规则 + 末尾默认 DROP 全禁）
+// - preGuardCmds: 写入 nat/IPT_FWD_PREROUTING（用户转发通道自定义规则 + 末尾跳转至 IPT_FWD_DNAT 使已启用转发规则自动过白）
+// - fwdGuardCmds: 写入 filter/IPT_FWD_FORWARD（用户转发通道自定义规则 + 跳转至 IPT_FWD_FWD_ALLOW 自动放行转发规则并计流 + RELATED,ESTABLISHED 回包 + 末尾默认 DROP 全禁）
 func (m *Manager) BuildFirewallCommands(fwRules []*model.FirewallRule, forwardRules []*model.ForwardRule) (inputCmds, preGuardCmds, fwdGuardCmds [][]string) {
 	sorted := make([]*model.FirewallRule, 0, len(fwRules))
 	for _, r := range fwRules {
@@ -830,43 +812,48 @@ func (m *Manager) BuildFirewallCommands(fwRules []*model.FirewallRule, forwardRu
 		}
 	}
 
-	// 1. 生成 filter/IPT_FWD_INPUT（只要存在本机防火墙规则或转发白名单规则，自动注入防自锁安全保护）
-	if len(inputRules) > 0 || len(wlForwardRules) > 0 {
-		inputCmds = append(inputCmds,
-			[]string{"-t", "filter", "-A", m.inputChain, "-i", "lo", "-m", "comment", "--comment", "ipt_fw_safe_lo", "-j", "ACCEPT"},
-			[]string{"-t", "filter", "-A", m.inputChain, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-m", "comment", "--comment", "ipt_fw_safe_estab", "-j", "ACCEPT"},
-		)
-		for _, r := range inputRules {
-			action := strings.ToUpper(strings.TrimSpace(r.Action))
-			portSpec := ""
-			if r.Port != nil {
-				portSpec = strings.TrimSpace(*r.Port)
-			}
-			comment := fmt.Sprintf("ipt_fw_%d", r.ID)
-			for _, proto := range expandProtocols(r.Protocol) {
-				cmd := []string{"-t", "filter", "-A", m.inputChain}
-				cmd = append(cmd, buildFirewallMatchBase(r, proto)...)
-				if proto == "tcp" || proto == "udp" {
-					cmd = appendPortMatchArgs(cmd, portSpec)
-				}
-				cmd = append(cmd, "-m", "comment", "--comment", comment, "-j", action)
-				inputCmds = append(inputCmds, cmd)
-			}
+	// 1. 生成 filter/IPT_FWD_INPUT：始终启用「默认全部禁止，白名单放行」策略
+	// 内置防自锁：本机回环 (lo) 与已建立连接/回包 (RELATED,ESTABLISHED) 永久放行
+	inputCmds = append(inputCmds,
+		[]string{"-t", "filter", "-A", m.inputChain, "-i", "lo", "-m", "comment", "--comment", "ipt_fw_safe_lo", "-j", "ACCEPT"},
+		[]string{"-t", "filter", "-A", m.inputChain, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-m", "comment", "--comment", "ipt_fw_safe_estab", "-j", "ACCEPT"},
+	)
+	for _, r := range inputRules {
+		action := strings.ToUpper(strings.TrimSpace(r.Action))
+		portSpec := ""
+		if r.Port != nil {
+			portSpec = strings.TrimSpace(*r.Port)
 		}
-		// 转发规则若配置了来源白名单，非白名单流量跳过 DNAT 后进入 INPUT，在此静默丢弃
-		for _, fr := range wlForwardRules {
-			listenPortStr := strconv.Itoa(fr.ListenPort)
-			comment := fmt.Sprintf("ipt_fwd_wl_drop_%d", fr.ID)
-			for _, proto := range expandProtocols(fr.Protocol) {
-				inputCmds = append(inputCmds, []string{
-					"-t", "filter", "-A", m.inputChain,
-					"-p", proto, "--dport", listenPortStr,
-					"-m", "comment", "--comment", comment,
-					"-j", "DROP",
-				})
+		comment := fmt.Sprintf("ipt_fw_%d", r.ID)
+		for _, proto := range expandProtocols(r.Protocol) {
+			cmd := []string{"-t", "filter", "-A", m.inputChain}
+			cmd = append(cmd, buildFirewallMatchBase(r, proto)...)
+			if proto == "tcp" || proto == "udp" {
+				cmd = appendPortMatchArgs(cmd, portSpec)
 			}
+			cmd = append(cmd, "-m", "comment", "--comment", comment, "-j", action)
+			inputCmds = append(inputCmds, cmd)
 		}
 	}
+	// 转发规则若配置了来源白名单，非白名单流量跳过 DNAT 后进入 INPUT，显式静默丢弃
+	for _, fr := range wlForwardRules {
+		listenPortStr := strconv.Itoa(fr.ListenPort)
+		comment := fmt.Sprintf("ipt_fwd_wl_drop_%d", fr.ID)
+		for _, proto := range expandProtocols(fr.Protocol) {
+			inputCmds = append(inputCmds, []string{
+				"-t", "filter", "-A", m.inputChain,
+				"-p", proto, "--dport", listenPortStr,
+				"-m", "comment", "--comment", comment,
+				"-j", "DROP",
+			})
+		}
+	}
+	// 本机入站默认全部禁止（未命中白名单的流量统一 DROP）
+	inputCmds = append(inputCmds, []string{
+		"-t", "filter", "-A", m.inputChain,
+		"-m", "comment", "--comment", "ipt_fw_default_deny",
+		"-j", "DROP",
+	})
 
 	// 2. 生成 nat/IPT_FWD_PREROUTING & filter/IPT_FWD_FORWARD 中的转发通道控制规则
 	for _, r := range fwdRules {
@@ -881,7 +868,7 @@ func (m *Manager) BuildFirewallCommands(fwRules []*model.FirewallRule, forwardRu
 		fwdTarget := action
 		if action == "ACCEPT" {
 			preTarget = m.dnatChain
-			fwdTarget = m.fwdAllowChain
+			fwdTarget = "ACCEPT"
 		}
 
 		for _, proto := range expandProtocols(r.Protocol) {
@@ -897,7 +884,7 @@ func (m *Manager) BuildFirewallCommands(fwRules []*model.FirewallRule, forwardRu
 
 			// filter/IPT_FWD_FORWARD 守卫（同时支持匹配目标端口与 DNAT 前原始监听端口）
 			if (proto == "tcp" || proto == "udp") && portSpec != "" {
-				// 匹配 DNAT 前的原始监听端口（如封禁本机转发监听端口 10080）
+				// 匹配 DNAT 前的原始监听端口（如控制本机转发监听端口）
 				for _, item := range strings.Split(portSpec, ",") {
 					item = strings.TrimSpace(item)
 					if item == "" {
@@ -907,7 +894,7 @@ func (m *Manager) BuildFirewallCommands(fwRules []*model.FirewallRule, forwardRu
 					origCmd = append(origCmd, "-m", "conntrack", "--ctproto", proto, "--ctstate", "DNAT", "--ctorigdstport", item, "-m", "comment", "--comment", comment, "-j", fwdTarget)
 					fwdGuardCmds = append(fwdGuardCmds, origCmd)
 				}
-				// 同时匹配转换后的目标端口（如封禁转发到远端 443）
+				// 同时匹配目标端口
 				dstCmd := append([]string{"-t", "filter", "-A", m.forwardChain}, base...)
 				dstCmd = appendPortMatchArgs(dstCmd, portSpec)
 				dstCmd = append(dstCmd, "-m", "comment", "--comment", comment, "-j", fwdTarget)
@@ -920,8 +907,16 @@ func (m *Manager) BuildFirewallCommands(fwRules []*model.FirewallRule, forwardRu
 		}
 	}
 
-	// 末尾统一跳转至 IPT_FWD_FWD_ALLOW：所有已启用的转发规则默认自动进入转发白名单并精确统计流量
-	fwdGuardCmds = append(fwdGuardCmds, []string{"-t", "filter", "-A", m.forwardChain, "-j", m.fwdAllowChain})
+	// nat/IPT_FWD_PREROUTING 末尾跳转至 IPT_FWD_DNAT：所有已启用的转发规则自动进入 DNAT 过白
+	preGuardCmds = append(preGuardCmds, []string{"-t", "nat", "-A", m.preroutingChain, "-j", m.dnatChain})
+
+	// filter/IPT_FWD_FORWARD：先跳转至 IPT_FWD_FWD_ALLOW 自动放行已启用的转发规则并精确统计流量，
+	// 再放行用户自定义转发白名单的已建立回包，最后默认全部禁止（DROP）
+	fwdGuardCmds = append(fwdGuardCmds,
+		[]string{"-t", "filter", "-A", m.forwardChain, "-j", m.fwdAllowChain},
+		[]string{"-t", "filter", "-A", m.forwardChain, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-m", "comment", "--comment", "ipt_fw_fwd_estab", "-j", "ACCEPT"},
+		[]string{"-t", "filter", "-A", m.forwardChain, "-m", "comment", "--comment", "ipt_fw_fwd_default_deny", "-j", "DROP"},
+	)
 	return inputCmds, preGuardCmds, fwdGuardCmds
 }
 
@@ -1036,7 +1031,7 @@ func (m *Manager) buildRuleCommandsInternal(rule *model.ForwardRule, action stri
 		downCmd = append(downCmd, "-m", "comment", "--comment", commentDown, "-j", "ACCEPT")
 		cmds = append(cmds, downCmd)
 
-		// 5. MANGLE IPT_FWD_ACCT 纯流量统计（挂在 mangle/FORWARD，不受 filter/FORWARD 前置 ACCEPT 规则影响，兼容 WireGuard/TUN/aaitr 等点对点网卡）
+		// 5. MANGLE IPT_FWD_ACCT 独立流量统计（挂在 mangle/FORWARD 第 1 行并使用 -j RETURN，兼容全部 iptables-legacy / iptables-nft 与 TUN/WireGuard 点对点网卡）
 		if includeMangleAcct {
 			addAcctUp := func(srcCIDR string) {
 				acctUp := []string{"-t", "mangle", action, m.acctChain}
@@ -1047,7 +1042,7 @@ func (m *Manager) buildRuleCommandsInternal(rule *model.ForwardRule, action stri
 				if isSharedTarget {
 					acctUp = append(acctUp, "-m", "conntrack", "--ctproto", proto, "--ctstate", "DNAT", "--ctorigdstport", listenPortStr)
 				}
-				acctUp = append(acctUp, "-m", "comment", "--comment", commentUp)
+				acctUp = append(acctUp, "-m", "comment", "--comment", commentUp, "-j", "RETURN")
 				cmds = append(cmds, acctUp)
 			}
 			if len(whitelist) > 0 {
@@ -1065,14 +1060,14 @@ func (m *Manager) buildRuleCommandsInternal(rule *model.ForwardRule, action stri
 			if isSharedTarget {
 				acctDown = append(acctDown, "-m", "conntrack", "--ctproto", proto, "--ctorigdstport", listenPortStr)
 			}
-			acctDown = append(acctDown, "-m", "comment", "--comment", commentDown)
+			acctDown = append(acctDown, "-m", "comment", "--comment", commentDown, "-j", "RETURN")
 			cmds = append(cmds, acctDown)
 		}
 	}
 	return cmds
 }
 
-// buildCompatFallbackArgs 当部分精简/旧版内核不支持 addrtype 或 --ctorigdstport 时，自动剥离高级匹配降级为通用兼容规则
+// buildCompatFallbackArgs 当部分精简/旧版内核不支持 addrtype、--ctorigdstport 或 --ctstate DNAT 时，自动剥离高级匹配降级为通用兼容规则
 func buildCompatFallbackArgs(args []string) ([]string, bool) {
 	var out []string
 	changed := false
@@ -1088,6 +1083,11 @@ func buildCompatFallbackArgs(args []string) ([]string, bool) {
 			continue
 		}
 		if args[i] == "--ctorigdstport" && i+1 < len(args) {
+			i++
+			changed = true
+			continue
+		}
+		if args[i] == "--ctstate" && i+1 < len(args) && args[i+1] == "DNAT" {
 			i++
 			changed = true
 			continue
@@ -1203,22 +1203,6 @@ func (m *Manager) SyncAll(rules []*model.ForwardRule, fwRules []*model.FirewallR
 			continue
 		}
 		executed = append(executed, "iptables "+strings.Join(applied, " "))
-	}
-
-	// 2. 同步系统原有 filter/INPUT（及 ufw-user-input）中的显式对外禁止访问规则至 IPT_FWD_PREROUTING 守卫链
-	snap := config.Snapshot()
-	var inputSpec, ufwInputSpec string
-	if !m.effectiveDryRun {
-		inputSpec, _ = m.runCmd("-t", "filter", "-S", "INPUT")
-		ufwInputSpec, _ = m.runCmd("-t", "filter", "-S", "ufw-user-input")
-	}
-	guardCmds := buildInputGuardCommands(inputSpec, ufwInputSpec, m.inputChain, m.preroutingChain, m.dnatChain, snap.Iptables.RespectInputPolicy)
-	for _, args := range guardCmds {
-		if _, err := m.runCmd(args...); err != nil {
-			log.Printf("[IPTABLES-GUARD] 跳过无法在 nat/PREROUTING 应用的守卫规则 (%s): %v", strings.Join(args, " "), err)
-			continue
-		}
-		executed = append(executed, "iptables "+strings.Join(args, " "))
 	}
 
 	for _, args := range fwdFwCmds {
@@ -1520,28 +1504,11 @@ func handleUDPRelay(pconn net.PacketConn, targetAddr string, cnt *ruleRelayCount
 	}
 }
 
-// 兼容 mangle 纯计数规则（target 列为空）与 filter ACCEPT 规则两种输出格式
+// 兼容 mangle RETURN / 无 target 列 与 filter ACCEPT 等全部 iptables-legacy / iptables-nft 输出格式
 var iptCounterRe = regexp.MustCompile(`^(\d+)\s+(\d+)\s+.*?/\*\s*ipt_fwd_(up|down)_(\d+)\s*\*/`)
 
-func (m *Manager) readRuleCounters() map[int][2]int64 {
+func parseRuleCountersOutput(out string) map[int][2]int64 {
 	res := make(map[int][2]int64)
-	if m.effectiveDryRun {
-		for rid, c := range m.relayCounters {
-			res[rid] = [2]int64{c.loadUp(), c.loadDown()}
-		}
-		return res
-	}
-	var out string
-	var err error
-	if m.mangleAcctOK {
-		out, err = m.runCmd("-t", "mangle", "-L", m.acctChain, "-n", "-v", "-x")
-	}
-	if !m.mangleAcctOK || err != nil || out == "" {
-		out, err = m.runCmd("-t", "filter", "-L", m.fwdAllowChain, "-n", "-v", "-x")
-	}
-	if err != nil || out == "" {
-		return res
-	}
 	for _, line := range strings.Split(out, "\n") {
 		matches := iptCounterRe.FindStringSubmatch(strings.TrimSpace(line))
 		if len(matches) == 5 {
@@ -1558,6 +1525,45 @@ func (m *Manager) readRuleCounters() map[int][2]int64 {
 		}
 	}
 	return res
+}
+
+// mergeRuleCounters 合并 mangle/IPT_FWD_ACCT 与 filter/IPT_FWD_FWD_ALLOW 两个链的字节计数，取较大值防单链失效导致 0 B/s
+func mergeRuleCounters(a, b map[int][2]int64) map[int][2]int64 {
+	res := make(map[int][2]int64, len(a)+len(b))
+	for rid, v := range a {
+		res[rid] = v
+	}
+	for rid, v := range b {
+		cur := res[rid]
+		if v[0] > cur[0] {
+			cur[0] = v[0]
+		}
+		if v[1] > cur[1] {
+			cur[1] = v[1]
+		}
+		res[rid] = cur
+	}
+	return res
+}
+
+func (m *Manager) readRuleCounters() map[int][2]int64 {
+	if m.effectiveDryRun {
+		res := make(map[int][2]int64)
+		for rid, c := range m.relayCounters {
+			res[rid] = [2]int64{c.loadUp(), c.loadDown()}
+		}
+		return res
+	}
+	var mangleRes, filterRes map[int][2]int64
+	if m.mangleAcctOK {
+		if out, err := m.runCmd("-t", "mangle", "-L", m.acctChain, "-n", "-v", "-x"); err == nil && out != "" {
+			mangleRes = parseRuleCountersOutput(out)
+		}
+	}
+	if out, err := m.runCmd("-t", "filter", "-L", m.fwdAllowChain, "-n", "-v", "-x"); err == nil && out != "" {
+		filterRes = parseRuleCountersOutput(out)
+	}
+	return mergeRuleCounters(mangleRes, filterRes)
 }
 
 func (m *Manager) readHostNicBytes() (int64, int64) {
@@ -1747,15 +1753,16 @@ func (m *Manager) GetStatus(activeRules []*model.ForwardRule, fwRules ...[]*mode
 	sysName := runtime.GOOS
 
 	preview := []string{
-		fmt.Sprintf("# 运行平台: %s | 专用链: filter/%s, nat/%s -> nat/%s, nat/%s, filter/%s -> filter/%s, mangle/%s", sysName, inChain, preChain, dnatChain, postChain, fwdChain, fwdAllow, acctChain),
-		fmt.Sprintf("# 流量与防火墙: mangle/%s 独立统计全网卡(含 TUN/WireGuard 点对点网卡)实时速率；%s 接管本机入站(内置 lo + ESTABLISHED 防自锁)", acctChain, inChain),
-		fmt.Sprintf("# 本机网卡默认 SNAT 源 IP: %s", defaultSnat),
+		fmt.Sprintf("# 运行平台: %s | 防火墙策略: 默认全部禁止 (DROP) + 白名单放行 + 转发规则自动过白", sysName),
+		fmt.Sprintf("# 专用链: filter/%s, nat/%s -> nat/%s, nat/%s, filter/%s -> filter/%s, mangle/%s", inChain, preChain, dnatChain, postChain, fwdChain, fwdAllow, acctChain),
+		fmt.Sprintf("# 双表流量统计: mangle/%s (enabled=%v) + filter/%s 取最大值，兼容全网卡(含 TUN/WireGuard 点对点网卡)", acctChain, includeAcct, fwdAllow),
+		fmt.Sprintf("# 本机默认路由 SNAT IP: %s", defaultSnat),
 		"sysctl -w net.ipv4.ip_forward=1",
 	}
 
 	inputCmds, preFwCmds, fwdFwCmds := m.BuildFirewallCommands(allFwRules, activeRules)
-	if len(inputCmds) > 0 || len(preFwCmds) > 0 || len(fwdFwCmds) > 1 {
-		preview = append(preview, "\n# ==================== 防火墙访问控制规则 ====================")
+	if len(inputCmds) > 0 || len(preFwCmds) > 0 || len(fwdFwCmds) > 0 {
+		preview = append(preview, "\n# ==================== 防火墙访问控制规则（默认全禁 + 白名单放行） ====================")
 		for _, args := range inputCmds {
 			preview = append(preview, "iptables "+strings.Join(args, " "))
 		}
@@ -1772,11 +1779,11 @@ func (m *Manager) GetStatus(activeRules []*model.ForwardRule, fwRules ...[]*mode
 		if !r.Enabled || r.ResolvedIP == nil || *r.ResolvedIP == "" {
 			continue
 		}
-		snat := defaultSnat
-		if r.SnatIP != nil && *r.SnatIP != "" {
-			snat = *r.SnatIP
+		snat := GetLocalSnatIP(*r.ResolvedIP)
+		if r.SnatIP != nil && IsIPv4Address(*r.SnatIP) {
+			snat = strings.TrimSpace(*r.SnatIP)
 		}
-		wlLabel := "全部来源(默认白名单)"
+		wlLabel := "全部来源(自动过白)"
 		if r.WhitelistIPs != nil && *r.WhitelistIPs != "" {
 			wlLabel = *r.WhitelistIPs
 		}
@@ -1789,12 +1796,30 @@ func (m *Manager) GetStatus(activeRules []*model.ForwardRule, fwRules ...[]*mode
 		}
 	}
 
+	// Linux 实机运行时附加内核实时计数器快照，方便核验流量命中与防火墙拦截情况
+	if isLinux && !effDryRun {
+		preview = append(preview, "\n# ==================== 内核实时命中计数器快照 ====================")
+		if includeAcct {
+			if out, err := m.runCmd("-t", "mangle", "-L", acctChain, "-n", "-v"); err == nil && strings.TrimSpace(out) != "" {
+				preview = append(preview, "# [mangle/"+acctChain+"]\n"+strings.TrimSpace(out))
+			}
+		}
+		if out, err := m.runCmd("-t", "filter", "-L", fwdAllow, "-n", "-v"); err == nil && strings.TrimSpace(out) != "" {
+			preview = append(preview, "\n# [filter/"+fwdAllow+"]\n"+strings.TrimSpace(out))
+		}
+		if out, err := m.runCmd("-t", "filter", "-L", inChain, "-n", "-v"); err == nil && strings.TrimSpace(out) != "" {
+			preview = append(preview, "\n# [filter/"+inChain+"]\n"+strings.TrimSpace(out))
+		}
+	}
+
 	return map[string]interface{}{
 		"dry_run":            effDryRun,
 		"os_name":            sysName,
 		"is_linux":           isLinux,
 		"is_macos":           isMacOS,
 		"ip_forward_enabled": m.CheckIPForwardStatus(),
+		"default_policy":     "DROP",
+		"mangle_acct_ok":     includeAcct,
 		"default_snat_ip":    defaultSnat,
 		"local_nics":         nics,
 		"commands_preview":   strings.Join(preview, "\n"),

@@ -348,7 +348,18 @@ func TestFirewallRulesCRUDAndValidation(t *testing.T) {
 		}
 	}
 
-	// 2. 新增 2 条防火墙规则（先白名单 priority=10，再禁止 priority=100）
+	// 2. 启动后应已自动预置 SSH 与 Web 面板防自锁默认白名单（2 条）
+	recInit := httptest.NewRecorder()
+	reqInit := httptest.NewRequest(http.MethodGet, "/api/firewall/rules", nil)
+	reqInit.Header.Set("Authorization", "Bearer "+token)
+	h.ServeHTTP(recInit, reqInit)
+	var initList []model.FirewallRule
+	_ = json.Unmarshal(recInit.Body.Bytes(), &initList)
+	if len(initList) != 2 || initList[0].Action != "ACCEPT" || initList[1].Action != "ACCEPT" {
+		t.Fatalf("expected 2 auto-seeded default ACCEPT whitelist rules, got %+v", initList)
+	}
+
+	// 3. 新增 2 条防火墙规则（特例封禁 priority=5，低优先级放行 priority=100）
 	createFW := func(payload map[string]interface{}) model.FirewallRule {
 		b, _ := json.Marshal(payload)
 		rec := httptest.NewRecorder()
@@ -364,13 +375,13 @@ func TestFirewallRulesCRUDAndValidation(t *testing.T) {
 	}
 
 	rDrop := createFW(map[string]interface{}{
-		"name": "禁止外网3306", "action": "DROP", "direction": "input", "protocol": "tcp", "port": "3306", "priority": 100, "enabled": true,
+		"name": "特例拉黑恶意IP", "action": "DROP", "direction": "both", "protocol": "all", "source_cidr": "9.9.9.9", "priority": 5, "enabled": true,
 	})
 	rAllow := createFW(map[string]interface{}{
-		"name": "放行内网3306", "action": "ACCEPT", "direction": "input", "protocol": "tcp", "port": "3306", "source_cidr": "10.0.0.0/8", "priority": 10, "enabled": true,
+		"name": "放行办公网3306", "action": "ACCEPT", "direction": "input", "protocol": "tcp", "port": "3306", "source_cidr": "10.0.0.0/8", "priority": 100, "enabled": true,
 	})
 
-	// 3. 列表应按 priority 升序返回（10 排在 100 前面）
+	// 4. 列表应按 priority 升序返回（priority=5 最先，100 最后）
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/firewall/rules", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -380,11 +391,11 @@ func TestFirewallRulesCRUDAndValidation(t *testing.T) {
 	}
 	var list []model.FirewallRule
 	_ = json.Unmarshal(rec.Body.Bytes(), &list)
-	if len(list) != 2 || list[0].ID != rAllow.ID || list[1].ID != rDrop.ID {
-		t.Fatalf("expected priority-sorted list [allow, drop], got %+v", list)
+	if len(list) != 4 || list[0].ID != rDrop.ID || list[len(list)-1].ID != rAllow.ID {
+		t.Fatalf("expected priority-sorted list with drop(5) first and allow(100) last, got %+v", list)
 	}
 
-	// 4. Toggle & Delete 正常生效
+	// 5. Toggle & Delete 正常生效
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/api/firewall/rules/1/toggle", nil)
 	req.Header.Set("Authorization", "Bearer "+token)

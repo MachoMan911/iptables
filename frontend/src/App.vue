@@ -184,7 +184,7 @@
           <button class="btn btn-outline" :disabled="syncingIptables" @click="forceSyncIptables">
             {{ syncingIptables ? "同步中..." : "强制重写 iptables" }}
           </button>
-          <button class="btn btn-outline" @click="openFirewallModal()">+ 新增防火墙规则</button>
+          <button class="btn btn-outline" @click="openFirewallModal()">+ 新增白名单规则</button>
           <button class="btn" @click="openRuleModal()">+ 新增转发规则</button>
         </div>
       </div>
@@ -241,7 +241,7 @@
                       <span v-else class="badge badge-red">解析失败</span>
                     </div>
                     <div class="mono" style="font-size:11.5px;color:var(--text-muted);margin-top:4px;white-space:nowrap;">
-                      本机 SNAT: <span style="color:#cbd5e1;">{{ r.snat_ip || status.iptables.default_snat_ip || "-" }}</span>
+                      本机 SNAT: <span style="color:#cbd5e1;">{{ r.snat_ip || r.effective_snat_ip || status.iptables.default_snat_ip || "-" }}</span>
                     </div>
                     <div style="margin-top:4px;">
                       <span
@@ -308,12 +308,16 @@
       <div v-show="activeTab === 'firewall'" class="card">
         <div class="preview-header" style="border-bottom: 1px solid var(--border);">
           <div>
-            <strong>iptables 防火墙访问控制（接管本机入站 &amp; 转发通道）</strong>
-            <div style="font-size:12px; color:var(--text-muted); margin-top:2px;">
-              内置防自锁保护：本机回环 (lo) 与已建立连接 (RELATED,ESTABLISHED) 永久放行；已启用的转发规则默认自动进入转发白名单。优先级数字越小越先匹配（建议白名单设 10，禁止规则设 100）。
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong>iptables 防火墙白名单控制</strong>
+              <span class="badge badge-red">默认策略: 全部禁止 (DROP)</span>
+              <span class="badge badge-green">转发规则自动过白</span>
+            </div>
+            <div style="font-size:12px; color:var(--text-muted); margin-top:4px;">
+              本机入站 (INPUT) 与转发通道 (FORWARD) 默认全部禁止 (DROP)，已启用的转发规则自动放行过白，本机回环 (lo) 与已建立连接 (RELATED,ESTABLISHED) 永久放行。其他需要放行的端口/来源 IP 请在此添加白名单规则（优先级数字越小越先匹配）。
             </div>
           </div>
-          <button class="btn btn-sm" @click="openFirewallModal()">+ 新增防火墙规则</button>
+          <button class="btn btn-sm" @click="openFirewallModal()">+ 新增白名单规则</button>
         </div>
         <div class="table-responsive">
           <table class="responsive-table">
@@ -331,7 +335,7 @@
             </thead>
             <tbody>
               <tr v-if="firewallRules.length === 0" class="empty-row">
-                <td colspan="8" class="empty-state">暂无防火墙控制规则，点击右上角「+ 新增防火墙规则」添加对外禁止访问或白名单放行策略</td>
+                <td colspan="8" class="empty-state">当前默认策略为全部禁止 (DROP)，转发规则已自动过白；点击右上角「+ 新增白名单规则」添加其他需要放行的端口或来源 IP</td>
               </tr>
               <tr v-for="f in firewallRules" :key="f.id">
                 <td data-label="优先级" class="mono" style="font-weight:700;color:#60a5fa;">{{ f.priority }}</td>
@@ -521,7 +525,7 @@
               v-model="firewallForm.name"
               type="text"
               class="form-control"
-              placeholder="例如：禁止外网访问 MySQL 3306 / 仅放行办公网 IP"
+              placeholder="例如：放行办公网访问 MySQL 3306 / 放行 SSH 22 / 放行 HTTPS 443"
               required
             />
           </div>
@@ -529,9 +533,9 @@
             <div class="form-group">
               <label class="form-label">规则动作 *</label>
               <select v-model="firewallForm.action" class="form-control" @change="onFirewallActionChange">
-                <option value="DROP">禁止访问 (DROP 静默丢弃)</option>
-                <option value="REJECT">拒绝连接 (REJECT 返回拒绝)</option>
-                <option value="ACCEPT">白名单放行 (ACCEPT)</option>
+                <option value="ACCEPT">白名单放行 (ACCEPT · 推荐)</option>
+                <option value="DROP">特例禁止 (DROP 静默丢弃)</option>
+                <option value="REJECT">特例拒绝 (REJECT 返回拒绝)</option>
               </select>
             </div>
             <div class="form-group">
@@ -594,7 +598,7 @@
           <div class="form-group">
             <label class="form-label">匹配优先级 (1 ~ 9999，数字越小越优先) *</label>
             <input v-model.number="firewallForm.priority" type="number" class="form-control" min="1" max="9999" required />
-            <div class="form-hint">例如：办公网白名单设为 10，对外禁止访问设为 100，则会先放行办公网再拦截其余外部 IP；本机 127.0.0.1 与已建立连接始终自动放行防自锁。</div>
+            <div class="form-hint">默认策略为全部禁止 (DROP)，常规白名单放行保持默认优先级 10；如需对已放行端口中的特定 IP 单独拉黑，可选择 DROP 并设更小优先级（如 5）。</div>
           </div>
           <div class="form-group" style="display:flex; align-items:center; gap:8px; margin-top:8px;">
             <input id="fwEnabledChk" v-model="firewallForm.enabled" type="checkbox" style="width:16px; height:16px;" />
@@ -752,13 +756,13 @@ const ruleForm = reactive({
 const firewallForm = reactive({
   id: null,
   name: "",
-  action: "DROP",
+  action: "ACCEPT",
   direction: "input",
   protocol: "tcp",
   port: "",
   source_cidr: "",
   in_interface: "",
-  priority: 100,
+  priority: 10,
   enabled: true,
 });
 
@@ -1033,7 +1037,7 @@ async function deleteRule(r) {
 
 function onFirewallActionChange() {
   if (!firewallForm.id) {
-    firewallForm.priority = firewallForm.action === "ACCEPT" ? 10 : 100;
+    firewallForm.priority = firewallForm.action === "ACCEPT" ? 10 : 5;
   }
 }
 
@@ -1052,13 +1056,13 @@ function openFirewallModal(f = null) {
   } else {
     firewallForm.id = null;
     firewallForm.name = "";
-    firewallForm.action = "DROP";
+    firewallForm.action = "ACCEPT";
     firewallForm.direction = "input";
     firewallForm.protocol = "tcp";
     firewallForm.port = "";
     firewallForm.source_cidr = "";
     firewallForm.in_interface = "";
-    firewallForm.priority = 100;
+    firewallForm.priority = 10;
     firewallForm.enabled = true;
   }
   showFirewallModal.value = true;
@@ -1076,7 +1080,7 @@ async function submitFirewallRule() {
     port: noPortProto ? null : (firewallForm.port.trim() || null),
     source_cidr: firewallForm.source_cidr.trim() || null,
     in_interface: firewallForm.in_interface.trim() || null,
-    priority: Number(firewallForm.priority) || (firewallForm.action === "ACCEPT" ? 10 : 100),
+    priority: Number(firewallForm.priority) || (firewallForm.action === "ACCEPT" ? 10 : 5),
     enabled: firewallForm.enabled,
   };
   try {
