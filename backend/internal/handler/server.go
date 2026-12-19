@@ -139,8 +139,20 @@ func checkPortConflict(listenPort int, protocol string, excludeID int) error {
 	return nil
 }
 
-func NewRouter(frontendDir string) http.Handler {
+func NewRouter() http.Handler {
 	mux := http.NewServeMux()
+
+	// 0. 健康检查接口（供 Nginx / systemd / 探活使用）
+	mux.HandleFunc("/api/health", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"status":  "ok",
+			"service": "wallfacer-api",
+		})
+	}))
 
 	// 1. 等保三级挑战码接口
 	mux.HandleFunc("/api/auth/challenge", withCORS(func(w http.ResponseWriter, r *http.Request) {
@@ -728,15 +740,10 @@ func NewRouter(frontendDir string) http.Handler {
 		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 	}))
 
-	// 静态文件托管（仅托管编译后的前端产物目录，不暴露源码目录）
-	if frontendDir != "" {
-		fs := http.FileServer(http.Dir(frontendDir))
-		mux.Handle("/", fs)
-	} else {
-		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			writeError(w, http.StatusNotFound, "前端静态资源尚未编译，请先在 frontend 目录执行 npm run build")
-		})
-	}
+	// 纯 API 服务模式：不托管前端静态页面（Vue 前端由 Nginx 独立托管并将 /api/ 反向代理至本服务）
+	mux.HandleFunc("/", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, http.StatusNotFound, "本服务仅提供 /api/* 接口调度，Vue 前端页面请通过 Nginx 访问")
+	}))
 
 	return mux
 }

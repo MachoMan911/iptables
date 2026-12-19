@@ -7,8 +7,8 @@
 ## 一、核心特性
 
 1. **前后端分离架构（Go + Vue 3）**：
-   - **Go 后端（`backend/`）**：采用分层架构（`config` / `model` / `auth` / `database` / `iptables` / `dns` / `handler`），无 CGO 依赖，可一键交叉编译为单文件静态二进制在任意 Linux / macOS 服务器运行。
-   - **Vue 3 前端（`frontend/`）**：基于 **Vue 3 (`<script setup>` Composition API) + Vite** 构建，生产环境可编译为纯静态文件（`frontend/dist/`）由 Nginx 托管或由 Go 后端直接托管。
+   - **Go 后端（`backend/`）**：采用分层架构（`config` / `model` / `auth` / `database` / `iptables` / `dns` / `handler`），无 CGO 依赖，可一键交叉编译为单文件静态二进制；**仅提供纯 `/api/*` 接口调度与底层转发管理**，不托管前端静态页面。
+   - **Vue 3 前端（`frontend/`）**：基于 **Vue 3 (`<script setup>` Composition API) + Vite** 构建，生产环境编译为纯静态文件（`frontend/dist/`）**由 Nginx 独立托管**并将 `/api/` 反向代理至 Go 后端。
 2. **自定义数据库名（配置文件 DIY + 页面连通性测试）**：
    - 数据库连接信息与**自定义数据库名**完全在 [`backend/config.yaml`](./backend/config.yaml) 中 DIY 配置，**不在前端页面暴露任何数据库名、主机、端口或账号信息**。
    - 建表脚本 [`init.sql`](./init.sql) 无硬编码库名，支持导入任意名称的数据库；后端启动时也会自动执行 `CREATE DATABASE IF NOT EXISTS \`<自定义库名>\`` 并迁移表结构。
@@ -48,7 +48,7 @@ iptables-forwarder/
 │       ├── database/database.go     # MySQL 自动建库建表、重启清零锁定、连通性测试与本地回退存储
 │       ├── iptables/manager.go      # Linux iptables 专用链管理、macOS 原生转发器与实时网速采样
 │       ├── dns/watcher.go           # 定时域名解析检测与 IP 覆盖同步器
-│       └── handler/server.go        # RESTful API 路由、CORS 跨域与静态资源托管
+│       └── handler/server.go        # RESTful API 路由与 CORS 跨域（纯 API 调度，不托管静态资源）
 └── frontend/                        # Vue 3 前端工程 (Vite)
     ├── dist/                        # 预编译前端生产静态资源（开箱即用）
     ├── package.json                 # 前端依赖与脚本
@@ -97,7 +97,7 @@ sudo ./deploy.sh install -y \
   --nginx-domain forwarder.example.com
 ```
 
-> 若暂不配置 Nginx，省略 `--nginx-domain` 参数即可，Go 后端会自动托管编译好的前端页面，直接通过 `http://<服务器IP>:8080` 访问。
+> `wallfacer` 服务仅提供 `/api/*` 后端接口调度，Vue 前端静态产物（`${INSTALL_DIR}/frontend/dist`）需由 **Nginx** 托管并配置 `/api/` 反向代理；建议安装时传入 `--nginx-domain` 自动生成 Nginx 配置，或参照下方「八、Nginx 生产环境配置指南」手动配置。
 
 ### 3. `deploy.sh` 常用运维子命令
 

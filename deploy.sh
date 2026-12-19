@@ -833,9 +833,11 @@ case "${COMMAND}" in
         echo -e "  - 配置文件:     ${CYAN}${INSTALL_DIR}/config.yaml${NC}"
         echo -e "  - 自定义数据库: ${CYAN}${MYSQL_DATABASE}${NC} (程序已自动建库建表，失败时自动回退本地存储)"
         if [[ -n "${NGINX_DOMAIN}" ]]; then
-            echo -e "  - 访问地址:     ${CYAN}http://${NGINX_DOMAIN}${NC}"
+            echo -e "  - 前端访问地址: ${CYAN}http://${NGINX_DOMAIN}${NC} (Nginx 托管 ${INSTALL_DIR}/frontend/dist)"
+            echo -e "  - 后端 API 地址:${CYAN} http://127.0.0.1:${SERVER_PORT}/api/${NC} (纯 API 服务)"
         else
-            echo -e "  - 访问地址:     ${CYAN}http://<服务器IP>:${SERVER_PORT}${NC}"
+            echo -e "  - 后端 API 地址:${CYAN} http://<服务器IP>:${SERVER_PORT}/api/${NC} (纯 API 调度，不托管前端页面)"
+            echo -e "  - 前端静态目录: ${CYAN}${INSTALL_DIR}/frontend/dist${NC} (请由 Nginx 托管并将 /api/ 反向代理至 127.0.0.1:${SERVER_PORT})"
         fi
         echo -e "  - 管理员账号:   ${CYAN}${ADMIN_USER}${NC}"
         echo -e "  - 管理员密码:   ${CYAN}${ADMIN_PASSWORD}${NC}"

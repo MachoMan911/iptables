@@ -60,24 +60,10 @@ func main() {
 		}
 	}()
 
-	candidates := []string{
-		filepath.Join(exeDir, "frontend", "dist"),
-		filepath.Join(exeDir, "..", "frontend", "dist"),
-		filepath.Join("..", "frontend", "dist"),
-		filepath.Join("frontend", "dist"),
-	}
-	frontendDir := ""
-	for _, c := range candidates {
-		if _, err := os.Stat(filepath.Join(c, "index.html")); err == nil {
-			frontendDir = c
-			break
-		}
-	}
-
 	snap := config.Snapshot()
 	addr := fmt.Sprintf("%s:%d", snap.Server.Host, snap.Server.Port)
-	log.Printf("面壁者转发 (Go Backend) 已启动，监听地址: http://%s (当前数据库: %s)", addr, snap.MySQL.Database)
-	if err := http.ListenAndServe(addr, handler.NewRouter(frontendDir)); err != nil {
+	log.Printf("面壁者转发 API 服务 (Go Backend) 已启动，监听地址: http://%s (当前数据库: %s，仅提供 /api/* 接口，前端由 Nginx 托管)", addr, snap.MySQL.Database)
+	if err := http.ListenAndServe(addr, handler.NewRouter()); err != nil {
 		log.Fatalf("服务异常退出: %v", err)
 	}
 }

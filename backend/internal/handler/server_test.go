@@ -81,7 +81,7 @@ iptables:
 	if err := database.DB.Init(); err != nil {
 		t.Fatalf("init db: %v", err)
 	}
-	return NewRouter("")
+	return NewRouter()
 }
 
 func getChallenge(t *testing.T, h http.Handler) map[string]string {
@@ -192,6 +192,18 @@ func TestAuthSecurityAndPasswordRevocation(t *testing.T) {
 	h.ServeHTTP(recNew, reqNew)
 	if recNew.Code != http.StatusOK {
 		t.Fatalf("expected new token 200, got %d", recNew.Code)
+	}
+
+	// 5. 确认纯 API 服务模式：访问根路径不托管 Vue 静态文件，且 /api/health 正常响应
+	recRoot := httptest.NewRecorder()
+	h.ServeHTTP(recRoot, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recRoot.Code != http.StatusNotFound {
+		t.Fatalf("expected GET / 404 in pure API mode, got %d %s", recRoot.Code, recRoot.Body.String())
+	}
+	recHealth := httptest.NewRecorder()
+	h.ServeHTTP(recHealth, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+	if recHealth.Code != http.StatusOK {
+		t.Fatalf("expected GET /api/health 200, got %d %s", recHealth.Code, recHealth.Body.String())
 	}
 
 	// 校验中文等非 ASCII 字符口令长度判断
