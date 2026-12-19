@@ -195,8 +195,9 @@ dns_watcher:
 
 iptables:
   auto_enable_ip_forward: true                       # 启动时自动执行 sysctl -w net.ipv4.ip_forward=1 开启内核转发
-  chain_prefix: "IPT_FWD"                            # 自定义 iptables 链前缀（生成 IPT_FWD_PREROUTING 等独立链）
+  chain_prefix: "IPT_FWD"                            # 自定义 iptables 链前缀（生成 IPT_FWD_PREROUTING / IPT_FWD_DNAT 等独立链）
   dry_run: false                                     # 设为 true 时仅生成命令不实际执行（非 Linux 环境自动使用内置转发器）
+  respect_input_policy: false                        # 默认自动遵守 INPUT/FORWARD 中显式 DROP/REJECT；设为 true 时同时遵守 INPUT 默认 DROP 策略
 ```
 
 > **环境变量覆盖支持**：

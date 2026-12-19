@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -39,30 +40,35 @@ func buildMySQLDSN(cfg config.MySQLConfig, dbName string, timeout time.Duration)
 }
 
 type Store struct {
-	mu           sync.RWMutex
-	db           *sql.DB
-	isMySQL      bool
-	activeMode   string
-	fallbackPath string
-	memUsers     []*model.User
-	memRules     []*model.ForwardRule
-	memLogs      []*model.DnsChangeLog
-	nextRuleID   int
-	nextLogID    int
+	mu               sync.RWMutex
+	db               *sql.DB
+	isMySQL          bool
+	activeMode       string
+	fallbackPath     string
+	memUsers         []*model.User
+	memRules         []*model.ForwardRule
+	memLogs          []*model.DnsChangeLog
+	memFirewallRules []*model.FirewallRule
+	nextRuleID       int
+	nextLogID        int
+	nextFirewallID   int
 }
 
 var DB = &Store{
-	fallbackPath: "local_store.json",
-	nextRuleID:   1,
-	nextLogID:    1,
+	fallbackPath:   "local_store.json",
+	nextRuleID:     1,
+	nextLogID:      1,
+	nextFirewallID: 1,
 }
 
 type localPersistData struct {
-	Users      []*model.User         `json:"users"`
-	Rules      []*model.ForwardRule  `json:"rules"`
-	Logs       []*model.DnsChangeLog `json:"logs"`
-	NextRuleID int                   `json:"next_rule_id"`
-	NextLogID  int                   `json:"next_log_id"`
+	Users          []*model.User         `json:"users"`
+	Rules          []*model.ForwardRule  `json:"rules"`
+	Logs           []*model.DnsChangeLog `json:"logs"`
+	FirewallRules  []*model.FirewallRule `json:"firewall_rules"`
+	NextRuleID     int                   `json:"next_rule_id"`
+	NextLogID      int                   `json:"next_log_id"`
+	NextFirewallID int                   `json:"next_firewall_id"`
 }
 
 func (s *Store) Init() error {
@@ -164,6 +170,7 @@ func migrateMySQLTablesOn(db *sql.DB, authCfg config.AuthConfig) error {
 			is_domain TINYINT(1) NOT NULL DEFAULT 0,
 			resolved_ip VARCHAR(64) DEFAULT NULL,
 			snat_ip VARCHAR(64) DEFAULT NULL,
+			whitelist_ips VARCHAR(512) DEFAULT NULL,
 			up_bytes BIGINT NOT NULL DEFAULT 0,
 			down_bytes BIGINT NOT NULL DEFAULT 0,
 			enabled TINYINT(1) NOT NULL DEFAULT 1,
@@ -186,10 +193,36 @@ func migrateMySQLTablesOn(db *sql.DB, authCfg config.AuthConfig) error {
 			INDEX idx_rule_id (rule_id),
 			INDEX idx_created_at (created_at)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`,
+
+		`CREATE TABLE IF NOT EXISTS firewall_rules (
+			id INT AUTO_INCREMENT PRIMARY KEY,
+			name VARCHAR(128) NOT NULL,
+			action VARCHAR(16) NOT NULL DEFAULT 'DROP',
+			direction VARCHAR(16) NOT NULL DEFAULT 'input',
+			protocol VARCHAR(16) NOT NULL DEFAULT 'tcp',
+			port VARCHAR(128) DEFAULT NULL,
+			source_cidr VARCHAR(64) DEFAULT NULL,
+			in_interface VARCHAR(32) DEFAULT NULL,
+			priority INT NOT NULL DEFAULT 100,
+			enabled TINYINT(1) NOT NULL DEFAULT 1,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+			INDEX idx_priority_id (priority, id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`,
 	}
 
 	for _, q := range tableSQLs {
 		if _, err := db.Exec(q); err != nil {
+			return err
+		}
+	}
+
+	// 平滑升级已有数据库：若 forward_rules 缺少 whitelist_ips 列则自动补齐
+	var colCount int
+	if err := db.QueryRow(
+		`SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'forward_rules' AND COLUMN_NAME = 'whitelist_ips'`,
+	).Scan(&colCount); err == nil && colCount == 0 {
+		if _, err := db.Exec(`ALTER TABLE forward_rules ADD COLUMN whitelist_ips VARCHAR(512) DEFAULT NULL AFTER snat_ip`); err != nil {
 			return err
 		}
 	}
@@ -216,8 +249,10 @@ func (s *Store) loadFallbackLocked(snap config.ConfigSnapshot) {
 	s.memUsers = nil
 	s.memRules = nil
 	s.memLogs = nil
+	s.memFirewallRules = nil
 	s.nextRuleID = 1
 	s.nextLogID = 1
+	s.nextFirewallID = 1
 	s.fallbackPath = "local_store.json"
 	if snap.ConfigPath != "" {
 		dir := filepath.Dir(snap.ConfigPath)
@@ -231,11 +266,15 @@ func (s *Store) loadFallbackLocked(snap config.ConfigSnapshot) {
 			s.memUsers = p.Users
 			s.memRules = p.Rules
 			s.memLogs = p.Logs
+			s.memFirewallRules = p.FirewallRules
 			if p.NextRuleID > 0 {
 				s.nextRuleID = p.NextRuleID
 			}
 			if p.NextLogID > 0 {
 				s.nextLogID = p.NextLogID
+			}
+			if p.NextFirewallID > 0 {
+				s.nextFirewallID = p.NextFirewallID
 			}
 		}
 	}
@@ -338,11 +377,13 @@ func (s *Store) TestConnection() (bool, int64, string) {
 
 func (s *Store) saveFallbackLocked() {
 	p := localPersistData{
-		Users:      s.memUsers,
-		Rules:      s.memRules,
-		Logs:       s.memLogs,
-		NextRuleID: s.nextRuleID,
-		NextLogID:  s.nextLogID,
+		Users:          s.memUsers,
+		Rules:          s.memRules,
+		Logs:           s.memLogs,
+		FirewallRules:  s.memFirewallRules,
+		NextRuleID:     s.nextRuleID,
+		NextLogID:      s.nextLogID,
+		NextFirewallID: s.nextFirewallID,
 	}
 	if out, err := json.MarshalIndent(p, "", "  "); err == nil {
 		_ = os.WriteFile(s.fallbackPath, out, 0600)
@@ -475,11 +516,11 @@ func (s *Store) RecordLoginFailure(userID int, maxAttempts int, lockMinutes int)
 
 func scanRuleRow(scanner interface{ Scan(dest ...interface{}) error }) (*model.ForwardRule, error) {
 	r := &model.ForwardRule{}
-	var resolvedIP, snatIP, lastErr sql.NullString
+	var resolvedIP, snatIP, whitelistIPs, lastErr sql.NullString
 	var lastChecked, lastChanged sql.NullTime
 	if err := scanner.Scan(
 		&r.ID, &r.Name, &r.Protocol, &r.ListenPort, &r.TargetHost, &r.TargetPort, &r.IsDomain,
-		&resolvedIP, &snatIP, &r.UpBytes, &r.DownBytes, &r.Enabled, &lastChecked, &lastChanged, &lastErr, &r.CreatedAt, &r.UpdatedAt,
+		&resolvedIP, &snatIP, &whitelistIPs, &r.UpBytes, &r.DownBytes, &r.Enabled, &lastChecked, &lastChanged, &lastErr, &r.CreatedAt, &r.UpdatedAt,
 	); err != nil {
 		return nil, err
 	}
@@ -488,6 +529,9 @@ func scanRuleRow(scanner interface{ Scan(dest ...interface{}) error }) (*model.F
 	}
 	if snatIP.Valid {
 		r.SnatIP = &snatIP.String
+	}
+	if whitelistIPs.Valid {
+		r.WhitelistIPs = &whitelistIPs.String
 	}
 	if lastChecked.Valid {
 		r.LastCheckedAt = &lastChecked.Time
@@ -509,7 +553,7 @@ func (s *Store) ListRules() ([]*model.ForwardRule, error) {
 	if s.isMySQL {
 		rows, err := s.db.Query(
 			`SELECT id, name, protocol, listen_port, target_host, target_port, is_domain,
-			 resolved_ip, snat_ip, up_bytes, down_bytes, enabled, last_checked_at, last_changed_at, last_error, created_at, updated_at
+			 resolved_ip, snat_ip, whitelist_ips, up_bytes, down_bytes, enabled, last_checked_at, last_changed_at, last_error, created_at, updated_at
 			 FROM forward_rules ORDER BY id DESC`,
 		)
 		if err != nil {
@@ -546,7 +590,7 @@ func (s *Store) GetRule(id int) (*model.ForwardRule, error) {
 	if s.isMySQL {
 		row := s.db.QueryRow(
 			`SELECT id, name, protocol, listen_port, target_host, target_port, is_domain,
-			 resolved_ip, snat_ip, up_bytes, down_bytes, enabled, last_checked_at, last_changed_at, last_error, created_at, updated_at
+			 resolved_ip, snat_ip, whitelist_ips, up_bytes, down_bytes, enabled, last_checked_at, last_changed_at, last_error, created_at, updated_at
 			 FROM forward_rules WHERE id = ? LIMIT 1`, id,
 		)
 		r, err := scanRuleRow(row)
@@ -580,10 +624,10 @@ func (s *Store) CreateRule(r *model.ForwardRule) (*model.ForwardRule, error) {
 	if s.isMySQL {
 		res, err := s.db.Exec(
 			`INSERT INTO forward_rules
-			 (name, protocol, listen_port, target_host, target_port, is_domain, resolved_ip, snat_ip, up_bytes, down_bytes, enabled, last_checked_at, last_changed_at, last_error, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 (name, protocol, listen_port, target_host, target_port, is_domain, resolved_ip, snat_ip, whitelist_ips, up_bytes, down_bytes, enabled, last_checked_at, last_changed_at, last_error, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			r.Name, r.Protocol, r.ListenPort, r.TargetHost, r.TargetPort, r.IsDomain,
-			r.ResolvedIP, r.SnatIP, r.UpBytes, r.DownBytes, r.Enabled, r.LastCheckedAt, r.LastChangedAt, r.LastError, r.CreatedAt, r.UpdatedAt,
+			r.ResolvedIP, r.SnatIP, r.WhitelistIPs, r.UpBytes, r.DownBytes, r.Enabled, r.LastCheckedAt, r.LastChangedAt, r.LastError, r.CreatedAt, r.UpdatedAt,
 		)
 		if err != nil {
 			return nil, err
@@ -611,10 +655,10 @@ func (s *Store) UpdateRule(r *model.ForwardRule) error {
 		_, err := s.db.Exec(
 			`UPDATE forward_rules SET
 			 name=?, protocol=?, listen_port=?, target_host=?, target_port=?, is_domain=?,
-			 resolved_ip=?, snat_ip=?, enabled=?, last_checked_at=?, last_changed_at=?, last_error=?, updated_at=?
+			 resolved_ip=?, snat_ip=?, whitelist_ips=?, enabled=?, last_checked_at=?, last_changed_at=?, last_error=?, updated_at=?
 			 WHERE id=?`,
 			r.Name, r.Protocol, r.ListenPort, r.TargetHost, r.TargetPort, r.IsDomain,
-			r.ResolvedIP, r.SnatIP, r.Enabled, r.LastCheckedAt, r.LastChangedAt, r.LastError, r.UpdatedAt, r.ID,
+			r.ResolvedIP, r.SnatIP, r.WhitelistIPs, r.Enabled, r.LastCheckedAt, r.LastChangedAt, r.LastError, r.UpdatedAt, r.ID,
 		)
 		return err
 	}
@@ -843,5 +887,194 @@ func (s *Store) ListDnsLogs(limit int) ([]*model.DnsChangeLog, error) {
 		res = append(res, &cp)
 	}
 	return res, nil
+}
+
+// ==================== 防火墙规则操作 ====================
+
+func scanFirewallRow(scanner interface{ Scan(dest ...interface{}) error }) (*model.FirewallRule, error) {
+	r := &model.FirewallRule{}
+	var port, sourceCIDR, inIface sql.NullString
+	if err := scanner.Scan(
+		&r.ID, &r.Name, &r.Action, &r.Direction, &r.Protocol,
+		&port, &sourceCIDR, &inIface, &r.Priority, &r.Enabled, &r.CreatedAt, &r.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	if port.Valid {
+		r.Port = &port.String
+	}
+	if sourceCIDR.Valid {
+		r.SourceCIDR = &sourceCIDR.String
+	}
+	if inIface.Valid {
+		r.InInterface = &inIface.String
+	}
+	return r, nil
+}
+
+func (s *Store) ListFirewallRules() ([]*model.FirewallRule, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.isMySQL {
+		rows, err := s.db.Query(
+			`SELECT id, name, action, direction, protocol, port, source_cidr, in_interface, priority, enabled, created_at, updated_at
+			 FROM firewall_rules ORDER BY priority ASC, id ASC`,
+		)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var list []*model.FirewallRule
+		for rows.Next() {
+			r, err := scanFirewallRow(rows)
+			if err != nil {
+				return nil, err
+			}
+			list = append(list, r)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return list, nil
+	}
+
+	res := make([]*model.FirewallRule, 0, len(s.memFirewallRules))
+	for _, r := range s.memFirewallRules {
+		cp := *r
+		res = append(res, &cp)
+	}
+	sort.Slice(res, func(i, j int) bool {
+		if res[i].Priority != res[j].Priority {
+			return res[i].Priority < res[j].Priority
+		}
+		return res[i].ID < res[j].ID
+	})
+	return res, nil
+}
+
+func (s *Store) GetFirewallRule(id int) (*model.FirewallRule, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.isMySQL {
+		row := s.db.QueryRow(
+			`SELECT id, name, action, direction, protocol, port, source_cidr, in_interface, priority, enabled, created_at, updated_at
+			 FROM firewall_rules WHERE id = ? LIMIT 1`, id,
+		)
+		r, err := scanFirewallRow(row)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, errors.New("防火墙规则不存在")
+			}
+			return nil, err
+		}
+		return r, nil
+	}
+
+	for _, r := range s.memFirewallRules {
+		if r.ID == id {
+			cp := *r
+			return &cp, nil
+		}
+	}
+	return nil, errors.New("防火墙规则不存在")
+}
+
+func (s *Store) CreateFirewallRule(r *model.FirewallRule) (*model.FirewallRule, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now()
+	r.CreatedAt = now
+	r.UpdatedAt = now
+
+	if s.isMySQL {
+		res, err := s.db.Exec(
+			`INSERT INTO firewall_rules
+			 (name, action, direction, protocol, port, source_cidr, in_interface, priority, enabled, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			r.Name, r.Action, r.Direction, r.Protocol, r.Port, r.SourceCIDR, r.InInterface, r.Priority, r.Enabled, r.CreatedAt, r.UpdatedAt,
+		)
+		if err != nil {
+			return nil, err
+		}
+		lastID, _ := res.LastInsertId()
+		r.ID = int(lastID)
+		return r, nil
+	}
+
+	r.ID = s.nextFirewallID
+	s.nextFirewallID++
+	cp := *r
+	s.memFirewallRules = append(s.memFirewallRules, &cp)
+	s.saveFallbackLocked()
+	return r, nil
+}
+
+func (s *Store) UpdateFirewallRule(r *model.FirewallRule) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	r.UpdatedAt = time.Now()
+	if s.isMySQL {
+		_, err := s.db.Exec(
+			`UPDATE firewall_rules SET
+			 name=?, action=?, direction=?, protocol=?, port=?, source_cidr=?, in_interface=?, priority=?, enabled=?, updated_at=?
+			 WHERE id=?`,
+			r.Name, r.Action, r.Direction, r.Protocol, r.Port, r.SourceCIDR, r.InInterface, r.Priority, r.Enabled, r.UpdatedAt, r.ID,
+		)
+		return err
+	}
+
+	for i, existing := range s.memFirewallRules {
+		if existing.ID == r.ID {
+			cp := *r
+			s.memFirewallRules[i] = &cp
+			s.saveFallbackLocked()
+			return nil
+		}
+	}
+	return errors.New("防火墙规则不存在")
+}
+
+func (s *Store) ToggleFirewallRule(id int, enabled bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now()
+	if s.isMySQL {
+		_, err := s.db.Exec("UPDATE firewall_rules SET enabled=?, updated_at=? WHERE id=?", enabled, now, id)
+		return err
+	}
+
+	for _, existing := range s.memFirewallRules {
+		if existing.ID == id {
+			existing.Enabled = enabled
+			existing.UpdatedAt = now
+			s.saveFallbackLocked()
+			return nil
+		}
+	}
+	return errors.New("防火墙规则不存在")
+}
+
+func (s *Store) DeleteFirewallRule(id int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.isMySQL {
+		_, err := s.db.Exec("DELETE FROM firewall_rules WHERE id = ?", id)
+		return err
+	}
+
+	for i, existing := range s.memFirewallRules {
+		if existing.ID == id {
+			s.memFirewallRules = append(s.memFirewallRules[:i], s.memFirewallRules[i+1:]...)
+			s.saveFallbackLocked()
+			return nil
+		}
+	}
+	return errors.New("防火墙规则不存在")
 }
 

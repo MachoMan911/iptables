@@ -86,7 +86,7 @@
           </div>
           <div class="stat-footer">
             <span class="stat-footer-text">
-              转发规则配置与持久化管理
+              防火墙规则: <strong style="color:var(--text);">{{ status.enabled_firewall_rules }} / {{ status.total_firewall_rules }}</strong>
             </span>
             <button class="btn btn-outline btn-sm" style="padding: 3px 9px;" :disabled="testingDb" @click="testDbConnection">
               {{ testingDb ? "检测中..." : "测试数据库连接" }}
@@ -172,6 +172,7 @@
       <div class="toolbar">
         <div class="tabs">
           <button class="tab-btn" :class="{ active: activeTab === 'rules' }" @click="switchTab('rules')">转发规则管理</button>
+          <button class="tab-btn" :class="{ active: activeTab === 'firewall' }" @click="switchTab('firewall')">防火墙规则控制</button>
           <button class="tab-btn" :class="{ active: activeTab === 'logs' }" @click="switchTab('logs')">域名 IP 变更日志</button>
           <button class="tab-btn" :class="{ active: activeTab === 'preview' }" @click="switchTab('preview')">底层 iptables 规则预览</button>
         </div>
@@ -183,6 +184,7 @@
           <button class="btn btn-outline" :disabled="syncingIptables" @click="forceSyncIptables">
             {{ syncingIptables ? "同步中..." : "强制重写 iptables" }}
           </button>
+          <button class="btn btn-outline" @click="openFirewallModal()">+ 新增防火墙规则</button>
           <button class="btn" @click="openRuleModal()">+ 新增转发规则</button>
         </div>
       </div>
@@ -241,6 +243,16 @@
                     <div class="mono" style="font-size:11.5px;color:var(--text-muted);margin-top:4px;white-space:nowrap;">
                       本机 SNAT: <span style="color:#cbd5e1;">{{ r.snat_ip || status.iptables.default_snat_ip || "-" }}</span>
                     </div>
+                    <div style="margin-top:4px;">
+                      <span
+                        v-if="r.whitelist_ips"
+                        class="badge badge-yellow mono"
+                        :title="'仅允许白名单来源访问: ' + r.whitelist_ips"
+                      >
+                        白名单: {{ r.whitelist_ips.length > 22 ? r.whitelist_ips.slice(0, 22) + "..." : r.whitelist_ips }}
+                      </span>
+                      <span v-else class="badge badge-green">转发白名单 (全部来源)</span>
+                    </div>
                   </div>
                 </td>
                 <td data-label="实时上下行速度">
@@ -292,7 +304,85 @@
         </div>
       </div>
 
-      <!-- Tab 2: 域名 IP 变更日志 -->
+      <!-- Tab 2: 防火墙规则控制 -->
+      <div v-show="activeTab === 'firewall'" class="card">
+        <div class="preview-header" style="border-bottom: 1px solid var(--border);">
+          <div>
+            <strong>iptables 防火墙访问控制（接管本机入站 &amp; 转发通道）</strong>
+            <div style="font-size:12px; color:var(--text-muted); margin-top:2px;">
+              内置防自锁保护：本机回环 (lo) 与已建立连接 (RELATED,ESTABLISHED) 永久放行；已启用的转发规则默认自动进入转发白名单。优先级数字越小越先匹配（建议白名单设 10，禁止规则设 100）。
+            </div>
+          </div>
+          <button class="btn btn-sm" @click="openFirewallModal()">+ 新增防火墙规则</button>
+        </div>
+        <div class="table-responsive">
+          <table class="responsive-table">
+            <thead>
+              <tr>
+                <th>优先级</th>
+                <th>规则名称</th>
+                <th>动作</th>
+                <th>作用范围</th>
+                <th>协议 / 目标端口</th>
+                <th>来源 IP &amp; 网卡</th>
+                <th>状态</th>
+                <th style="text-align: right;">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="firewallRules.length === 0" class="empty-row">
+                <td colspan="8" class="empty-state">暂无防火墙控制规则，点击右上角「+ 新增防火墙规则」添加对外禁止访问或白名单放行策略</td>
+              </tr>
+              <tr v-for="f in firewallRules" :key="f.id">
+                <td data-label="优先级" class="mono" style="font-weight:700;color:#60a5fa;">{{ f.priority }}</td>
+                <td data-label="规则名称">
+                  <div style="display:flex;align-items:center;gap:6px;white-space:nowrap;">
+                    <span class="mono" style="color:var(--text-muted);font-size:12px;">#{{ f.id }}</span>
+                    <strong style="font-size:13.5px;">{{ f.name }}</strong>
+                  </div>
+                </td>
+                <td data-label="动作">
+                  <span v-if="f.action === 'DROP'" class="badge badge-red">禁止访问 (DROP)</span>
+                  <span v-else-if="f.action === 'REJECT'" class="badge badge-yellow">拒绝连接 (REJECT)</span>
+                  <span v-else class="badge badge-green">白名单放行 (ACCEPT)</span>
+                </td>
+                <td data-label="作用范围">
+                  <span v-if="f.direction === 'both'" class="badge badge-purple">全局 (INPUT+FORWARD)</span>
+                  <span v-else-if="f.direction === 'forward'" class="badge badge-blue">转发通道 (FORWARD)</span>
+                  <span v-else class="badge badge-blue">本机入站 (INPUT)</span>
+                </td>
+                <td data-label="协议 / 端口" class="mono">
+                  <span>{{ f.protocol.toUpperCase() }}</span>
+                  <span style="color:var(--text-muted);margin-left:6px;">
+                    {{ f.port ? `:${f.port}` : "(全部端口)" }}
+                  </span>
+                </td>
+                <td data-label="来源 IP & 网卡" class="mono">
+                  <div class="cell-content">
+                    <span>{{ f.source_cidr || "0.0.0.0/0 (全部来源)" }}</span>
+                    <span v-if="f.in_interface" style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">
+                      网卡: {{ f.in_interface }}
+                    </span>
+                  </div>
+                </td>
+                <td data-label="状态">
+                  <span v-if="f.enabled" class="badge badge-green">已启用</span>
+                  <span v-else class="badge badge-yellow">已停用</span>
+                </td>
+                <td data-label="操作" class="td-actions">
+                  <div class="rule-actions">
+                    <button class="btn btn-outline btn-sm" @click="toggleFirewallRule(f.id)">{{ f.enabled ? "停用" : "启用" }}</button>
+                    <button class="btn btn-outline btn-sm" @click="openFirewallModal(f)">编辑</button>
+                    <button class="btn btn-danger btn-sm" @click="deleteFirewallRule(f)">删除</button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Tab 3: 域名 IP 变更日志 -->
       <div v-show="activeTab === 'logs'" class="card">
         <div class="table-responsive">
           <table class="responsive-table">
@@ -329,7 +419,7 @@
           <div>
             <strong>当前生成的自定义链 iptables 转发指令</strong>
             <div style="font-size:12px; color:var(--text-muted); margin-top:2px;">
-              所有规则均隔离在专用链 (IPT_FWD_PREROUTING / IPT_FWD_POSTROUTING / IPT_FWD_FORWARD) 中，不会干扰系统原有规则
+              所有规则隔离在专用链 (IPT_FWD_INPUT / IPT_FWD_PREROUTING / IPT_FWD_DNAT / IPT_FWD_POSTROUTING / IPT_FWD_FORWARD / IPT_FWD_FWD_ALLOW) 中统一管理
             </div>
           </div>
           <button class="btn btn-outline btn-sm" @click="loadSystemStatus">刷新预览</button>
@@ -393,6 +483,16 @@
             </select>
             <div class="form-hint">自动读取本机网卡配置的 IPv4 地址执行 iptables -j SNAT --to-source</div>
           </div>
+          <div class="form-group">
+            <label class="form-label">来源白名单 IP / CIDR（可选）</label>
+            <input
+              v-model="ruleForm.whitelist_ips"
+              type="text"
+              class="form-control mono"
+              placeholder="留空允许全部来源；多个用逗号分隔，如 10.0.0.0/8, 1.2.3.4"
+            />
+            <div class="form-hint">已启用的转发规则默认自动进入转发白名单；若填写此项，仅白名单 IP 可访问该端口，其余外部来源自动 DROP</div>
+          </div>
           <div class="form-group" style="display:flex; align-items:center; gap:8px; margin-top:8px;">
             <input id="ruleEnabledChk" v-model="ruleForm.enabled" type="checkbox" style="width:16px; height:16px;" />
             <label for="ruleEnabledChk" style="font-size:13.5px; cursor:pointer;">保存后立即启用并写入转发引擎</label>
@@ -401,6 +501,109 @@
             <button type="button" class="btn btn-outline" :disabled="submittingRule" @click="showRuleModal = false">取消</button>
             <button type="submit" class="btn" :disabled="submittingRule">
               {{ submittingRule ? "保存中..." : "保存并生效" }}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- ==================== 弹窗：新增 / 编辑防火墙规则 ==================== -->
+    <div v-if="showFirewallModal" class="modal-backdrop">
+      <div class="modal-content">
+        <div class="modal-header">
+          <div class="modal-title">{{ firewallForm.id ? `编辑防火墙规则 #${firewallForm.id}` : "新增 iptables 防火墙规则" }}</div>
+          <button class="close-btn" @click="showFirewallModal = false">&times;</button>
+        </div>
+        <form @submit.prevent="submitFirewallRule">
+          <div class="form-group">
+            <label class="form-label">规则名称 *</label>
+            <input
+              v-model="firewallForm.name"
+              type="text"
+              class="form-control"
+              placeholder="例如：禁止外网访问 MySQL 3306 / 仅放行办公网 IP"
+              required
+            />
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label">规则动作 *</label>
+              <select v-model="firewallForm.action" class="form-control" @change="onFirewallActionChange">
+                <option value="DROP">禁止访问 (DROP 静默丢弃)</option>
+                <option value="REJECT">拒绝连接 (REJECT 返回拒绝)</option>
+                <option value="ACCEPT">白名单放行 (ACCEPT)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label">作用范围 *</label>
+              <select v-model="firewallForm.direction" class="form-control">
+                <option value="input">本机入站 (INPUT 端口控制)</option>
+                <option value="both">全局生效 (INPUT + FORWARD)</option>
+                <option value="forward">仅转发通道 (FORWARD)</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label">协议 *</label>
+              <select v-model="firewallForm.protocol" class="form-control">
+                <option value="tcp">TCP</option>
+                <option value="udp">UDP</option>
+                <option value="tcp+udp">TCP + UDP</option>
+                <option value="all">ALL (全部协议)</option>
+                <option value="icmp">ICMP</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label">目标端口（留空表示全部）</label>
+              <input
+                v-model="firewallForm.port"
+                type="text"
+                class="form-control mono"
+                :disabled="firewallForm.protocol === 'all' || firewallForm.protocol === 'icmp'"
+                placeholder="如 3306 或 80,443 或 8000:8080"
+              />
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label">来源 IP / CIDR 网段</label>
+              <input
+                v-model="firewallForm.source_cidr"
+                type="text"
+                class="form-control mono"
+                placeholder="留空代表 0.0.0.0/0 (所有外网)"
+              />
+            </div>
+            <div class="form-group">
+              <label class="form-label">入站网卡（可选）</label>
+              <select v-model="firewallForm.in_interface" class="form-control">
+                <option value="">全部网卡</option>
+                <option
+                  v-if="firewallForm.in_interface && !status.iptables.local_nics.some((n) => n.interface === firewallForm.in_interface)"
+                  :value="firewallForm.in_interface"
+                >
+                  {{ firewallForm.in_interface }}
+                </option>
+                <option v-for="nic in status.iptables.local_nics" :key="nic.interface + nic.ip" :value="nic.interface">
+                  {{ nic.interface }} ({{ nic.ip }})
+                </option>
+              </select>
+            </div>
+          </div>
+          <div class="form-group">
+            <label class="form-label">匹配优先级 (1 ~ 9999，数字越小越优先) *</label>
+            <input v-model.number="firewallForm.priority" type="number" class="form-control" min="1" max="9999" required />
+            <div class="form-hint">例如：办公网白名单设为 10，对外禁止访问设为 100，则会先放行办公网再拦截其余外部 IP；本机 127.0.0.1 与已建立连接始终自动放行防自锁。</div>
+          </div>
+          <div class="form-group" style="display:flex; align-items:center; gap:8px; margin-top:8px;">
+            <input id="fwEnabledChk" v-model="firewallForm.enabled" type="checkbox" style="width:16px; height:16px;" />
+            <label for="fwEnabledChk" style="font-size:13.5px; cursor:pointer;">保存后立即启用并写入 iptables</label>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-outline" :disabled="submittingFirewall" @click="showFirewallModal = false">取消</button>
+            <button type="submit" class="btn" :disabled="submittingFirewall">
+              {{ submittingFirewall ? "保存中..." : "保存并生效" }}
             </button>
           </div>
         </form>
@@ -492,6 +695,8 @@ const status = reactive({
   total_rules: 0,
   enabled_rules: 0,
   domain_rules: 0,
+  total_firewall_rules: 0,
+  enabled_firewall_rules: 0,
   db_connected: false,
   traffic: {
     total_up_bytes: 0,
@@ -517,13 +722,16 @@ const status = reactive({
 });
 
 const rules = ref([]);
+const firewallRules = ref([]);
 const dnsLogs = ref([]);
 
 const showRuleModal = ref(false);
+const showFirewallModal = ref(false);
 const showIntervalModal = ref(false);
 const showPasswordModal = ref(false);
 const testingDb = ref(false);
 const submittingRule = ref(false);
+const submittingFirewall = ref(false);
 const submittingInterval = ref(false);
 const submittingPassword = ref(false);
 const checkingDns = ref(false);
@@ -537,6 +745,20 @@ const ruleForm = reactive({
   target_host: "",
   target_port: 443,
   snat_ip: "",
+  whitelist_ips: "",
+  enabled: true,
+});
+
+const firewallForm = reactive({
+  id: null,
+  name: "",
+  action: "DROP",
+  direction: "input",
+  protocol: "tcp",
+  port: "",
+  source_cidr: "",
+  in_interface: "",
+  priority: 100,
   enabled: true,
 });
 
@@ -608,7 +830,9 @@ function formatSpeed(bytesPerSec) {
 
 function switchTab(tab) {
   activeTab.value = tab;
-  if (tab === "logs") {
+  if (tab === "firewall") {
+    loadFirewallRules();
+  } else if (tab === "logs") {
     loadDnsLogs();
   } else if (tab === "preview") {
     loadSystemStatus();
@@ -643,7 +867,7 @@ async function handleLogin() {
     currentUser.value = data.username;
     loginForm.username = "";
     isLoggedIn.value = true;
-    await Promise.all([loadSystemStatus(), loadRules(), loadDnsLogs()]);
+    await Promise.all([loadSystemStatus(), loadRules(), loadFirewallRules(), loadDnsLogs()]);
   } catch (err) {
     loginError.value = err.message;
   } finally {
@@ -655,6 +879,7 @@ function handleLogout(notify = true) {
   clearAuthStorage();
   isLoggedIn.value = false;
   showRuleModal.value = false;
+  showFirewallModal.value = false;
   showIntervalModal.value = false;
   showPasswordModal.value = false;
   if (notify) showToast("已安全退出登录");
@@ -681,6 +906,15 @@ async function loadRules() {
   }
 }
 
+async function loadFirewallRules() {
+  if (!isLoggedIn.value) return;
+  try {
+    firewallRules.value = await apiRequest("/api/firewall/rules");
+  } catch (err) {
+    console.error(err);
+  }
+}
+
 async function loadDnsLogs() {
   if (!isLoggedIn.value) return;
   try {
@@ -696,7 +930,7 @@ async function testDbConnection() {
   try {
     const res = await apiRequest("/api/db/test", { method: "POST" });
     showToast(res.message, !res.connected);
-    await Promise.all([loadSystemStatus(), loadRules(), loadDnsLogs()]);
+    await Promise.all([loadSystemStatus(), loadRules(), loadFirewallRules(), loadDnsLogs()]);
   } catch (err) {
     showToast(err.message, true);
   } finally {
@@ -713,6 +947,7 @@ function openRuleModal(r = null) {
     ruleForm.target_host = r.target_host;
     ruleForm.target_port = r.target_port;
     ruleForm.snat_ip = r.snat_ip || "";
+    ruleForm.whitelist_ips = r.whitelist_ips || "";
     ruleForm.enabled = r.enabled;
   } else {
     ruleForm.id = null;
@@ -722,6 +957,7 @@ function openRuleModal(r = null) {
     ruleForm.target_host = "";
     ruleForm.target_port = "";
     ruleForm.snat_ip = "";
+    ruleForm.whitelist_ips = "";
     ruleForm.enabled = true;
   }
   showRuleModal.value = true;
@@ -737,6 +973,7 @@ async function submitRule() {
     target_host: ruleForm.target_host.trim(),
     target_port: Number(ruleForm.target_port),
     snat_ip: ruleForm.snat_ip || null,
+    whitelist_ips: ruleForm.whitelist_ips.trim() || null,
     enabled: ruleForm.enabled,
   };
   try {
@@ -789,6 +1026,98 @@ async function deleteRule(r) {
     await apiRequest(`/api/rules/${r.id}`, { method: "DELETE" });
     showToast("规则已删除");
     await Promise.all([loadRules(), loadSystemStatus()]);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+function onFirewallActionChange() {
+  if (!firewallForm.id) {
+    firewallForm.priority = firewallForm.action === "ACCEPT" ? 10 : 100;
+  }
+}
+
+function openFirewallModal(f = null) {
+  if (f) {
+    firewallForm.id = f.id;
+    firewallForm.name = f.name;
+    firewallForm.action = f.action;
+    firewallForm.direction = f.direction;
+    firewallForm.protocol = f.protocol;
+    firewallForm.port = f.port || "";
+    firewallForm.source_cidr = f.source_cidr || "";
+    firewallForm.in_interface = f.in_interface || "";
+    firewallForm.priority = f.priority;
+    firewallForm.enabled = f.enabled;
+  } else {
+    firewallForm.id = null;
+    firewallForm.name = "";
+    firewallForm.action = "DROP";
+    firewallForm.direction = "input";
+    firewallForm.protocol = "tcp";
+    firewallForm.port = "";
+    firewallForm.source_cidr = "";
+    firewallForm.in_interface = "";
+    firewallForm.priority = 100;
+    firewallForm.enabled = true;
+  }
+  showFirewallModal.value = true;
+}
+
+async function submitFirewallRule() {
+  if (submittingFirewall.value) return;
+  submittingFirewall.value = true;
+  const noPortProto = firewallForm.protocol === "all" || firewallForm.protocol === "icmp";
+  const payload = {
+    name: firewallForm.name.trim(),
+    action: firewallForm.action,
+    direction: firewallForm.direction,
+    protocol: firewallForm.protocol,
+    port: noPortProto ? null : (firewallForm.port.trim() || null),
+    source_cidr: firewallForm.source_cidr.trim() || null,
+    in_interface: firewallForm.in_interface.trim() || null,
+    priority: Number(firewallForm.priority) || (firewallForm.action === "ACCEPT" ? 10 : 100),
+    enabled: firewallForm.enabled,
+  };
+  try {
+    if (firewallForm.id) {
+      await apiRequest(`/api/firewall/rules/${firewallForm.id}`, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      showToast("防火墙规则已更新并写入 iptables");
+    } else {
+      await apiRequest("/api/firewall/rules", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      showToast("新防火墙规则已添加并生效");
+    }
+    showFirewallModal.value = false;
+    await Promise.all([loadFirewallRules(), loadSystemStatus()]);
+  } catch (err) {
+    showToast(err.message, true);
+  } finally {
+    submittingFirewall.value = false;
+  }
+}
+
+async function toggleFirewallRule(id) {
+  try {
+    await apiRequest(`/api/firewall/rules/${id}/toggle`, { method: "POST" });
+    showToast("防火墙规则状态已切换");
+    await Promise.all([loadFirewallRules(), loadSystemStatus()]);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function deleteFirewallRule(f) {
+  if (!confirm(`确定要删除防火墙规则「${f.name}」吗？`)) return;
+  try {
+    await apiRequest(`/api/firewall/rules/${f.id}`, { method: "DELETE" });
+    showToast("防火墙规则已删除");
+    await Promise.all([loadFirewallRules(), loadSystemStatus()]);
   } catch (err) {
     showToast(err.message, true);
   }
@@ -897,6 +1226,9 @@ async function pollDashboard() {
   pollCount++;
   try {
     const tasks = [loadSystemStatus(), loadRules()];
+    if (activeTab.value === "firewall" && pollCount % 3 === 0) {
+      tasks.push(loadFirewallRules());
+    }
     if (activeTab.value === "logs" && pollCount % 4 === 0) {
       tasks.push(loadDnsLogs());
     }
@@ -910,7 +1242,7 @@ onMounted(() => {
   lastActivityAt = Date.now();
   ACTIVITY_EVENTS.forEach((evt) => window.addEventListener(evt, recordUserActivity, { passive: true }));
   if (isLoggedIn.value) {
-    Promise.all([loadSystemStatus(), loadRules(), loadDnsLogs()]);
+    Promise.all([loadSystemStatus(), loadRules(), loadFirewallRules(), loadDnsLogs()]);
   }
   pollTimer = setInterval(pollDashboard, 1500);
 });

@@ -284,14 +284,17 @@ func TestRuleValidationTrafficPreservationAndIptablesCommands(t *testing.T) {
 		t.Fatalf("traffic clobbered by UpdateRuleDNS: got up=%d down=%d err=%v", afterDNS.UpBytes, afterDNS.DownBytes, err)
 	}
 
-	// 5. 校验自定义 chain_prefix 与 conntrack --ctorigdstport 已生效
+	// 5. 校验自定义 chain_prefix、--dst-type LOCAL 与 conntrack --ctorigdstport 已生效
 	cmds := iptables.Mgr.BuildRuleCommands(afterDNS, "-A")
 	joined := ""
 	for _, c := range cmds {
 		joined += strings.Join(c, " ") + "\n"
 	}
-	if !strings.Contains(joined, "CUSTOM_FWD_PREROUTING") || !strings.Contains(joined, "CUSTOM_FWD_POSTROUTING") || !strings.Contains(joined, "CUSTOM_FWD_FORWARD") {
+	if !strings.Contains(joined, "CUSTOM_FWD_DNAT") || !strings.Contains(joined, "CUSTOM_FWD_POSTROUTING") || !strings.Contains(joined, "CUSTOM_FWD_FWD_ALLOW") {
 		t.Fatalf("custom chain prefix not applied: %s", joined)
+	}
+	if !strings.Contains(joined, "--dst-type LOCAL") {
+		t.Fatalf("PREROUTING DNAT missing --dst-type LOCAL: %s", joined)
 	}
 	if !strings.Contains(joined, "--ctorigdstport 10001") || !strings.Contains(joined, "--ctstate DNAT") {
 		t.Fatalf("conntrack --ctorigdstport / --ctstate DNAT missing: %s", joined)
@@ -320,4 +323,81 @@ func TestConcurrencyNoDataRace(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestFirewallRulesCRUDAndValidation(t *testing.T) {
+	h := setupTestEnv(t)
+	_, loginResp := loginTestUser(t, h, "admin", "Admin@2026!")
+	token := loginResp["access_token"].(string)
+
+	// 1. 校验非法防火墙规则被拒绝
+	badCases := []map[string]interface{}{
+		{"name": "", "action": "DROP", "direction": "input", "protocol": "tcp", "port": "3306", "priority": 100, "enabled": true},
+		{"name": "bad-action", "action": "ALLOW", "direction": "input", "protocol": "tcp", "priority": 100, "enabled": true},
+		{"name": "port-on-all", "action": "DROP", "direction": "input", "protocol": "all", "port": "3306", "priority": 100, "enabled": true},
+		{"name": "bad-cidr", "action": "DROP", "direction": "input", "protocol": "tcp", "source_cidr": "999.1.1.1", "priority": 100, "enabled": true},
+	}
+	for _, bc := range badCases {
+		b, _ := json.Marshal(bc)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/firewall/rules", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+token)
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %v, got %d %s", bc, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. 新增 2 条防火墙规则（先白名单 priority=10，再禁止 priority=100）
+	createFW := func(payload map[string]interface{}) model.FirewallRule {
+		b, _ := json.Marshal(payload)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/firewall/rules", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+token)
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("create firewall rule failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var out model.FirewallRule
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+
+	rDrop := createFW(map[string]interface{}{
+		"name": "禁止外网3306", "action": "DROP", "direction": "input", "protocol": "tcp", "port": "3306", "priority": 100, "enabled": true,
+	})
+	rAllow := createFW(map[string]interface{}{
+		"name": "放行内网3306", "action": "ACCEPT", "direction": "input", "protocol": "tcp", "port": "3306", "source_cidr": "10.0.0.0/8", "priority": 10, "enabled": true,
+	})
+
+	// 3. 列表应按 priority 升序返回（10 排在 100 前面）
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/firewall/rules", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list firewall rules failed: %d", rec.Code)
+	}
+	var list []model.FirewallRule
+	_ = json.Unmarshal(rec.Body.Bytes(), &list)
+	if len(list) != 2 || list[0].ID != rAllow.ID || list[1].ID != rDrop.ID {
+		t.Fatalf("expected priority-sorted list [allow, drop], got %+v", list)
+	}
+
+	// 4. Toggle & Delete 正常生效
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/firewall/rules/1/toggle", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("toggle firewall rule failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodDelete, "/api/firewall/rules/1", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete firewall rule failed: %d %s", rec.Code, rec.Body.String())
+	}
 }

@@ -81,41 +81,122 @@ func enrichRule(r *model.ForwardRule) *model.ForwardRule {
 	return r
 }
 
-func validateRuleMutation(req *model.RuleMutationRequest) (name, proto, targetHost string, snatIP *string, err error) {
+func validateRuleMutation(req *model.RuleMutationRequest) (name, proto, targetHost string, snatIP, whitelistIPs *string, err error) {
 	name = strings.TrimSpace(req.Name)
 	if name == "" {
-		return "", "", "", nil, fmt.Errorf("规则名称不能为空")
+		return "", "", "", nil, nil, fmt.Errorf("规则名称不能为空")
 	}
 	if len([]rune(name)) > 128 {
-		return "", "", "", nil, fmt.Errorf("规则名称长度不能超过 128 个字符")
+		return "", "", "", nil, nil, fmt.Errorf("规则名称长度不能超过 128 个字符")
 	}
 	proto = strings.ToLower(strings.TrimSpace(req.Protocol))
 	if proto != "tcp" && proto != "udp" && proto != "tcp+udp" {
-		return "", "", "", nil, fmt.Errorf("协议仅支持 tcp, udp 或 tcp+udp")
+		return "", "", "", nil, nil, fmt.Errorf("协议仅支持 tcp, udp 或 tcp+udp")
 	}
 	if req.ListenPort < 1 || req.ListenPort > 65535 {
-		return "", "", "", nil, fmt.Errorf("本机监听端口必须在 1 ~ 65535 之间")
+		return "", "", "", nil, nil, fmt.Errorf("本机监听端口必须在 1 ~ 65535 之间")
 	}
 	if req.TargetPort < 1 || req.TargetPort > 65535 {
-		return "", "", "", nil, fmt.Errorf("目标端口必须在 1 ~ 65535 之间")
+		return "", "", "", nil, nil, fmt.Errorf("目标端口必须在 1 ~ 65535 之间")
 	}
 	targetHost = strings.TrimSpace(req.TargetHost)
 	if targetHost == "" {
-		return "", "", "", nil, fmt.Errorf("目标域名或 IPv4 地址不能为空")
+		return "", "", "", nil, nil, fmt.Errorf("目标域名或 IPv4 地址不能为空")
 	}
 	if len(targetHost) > 255 {
-		return "", "", "", nil, fmt.Errorf("目标地址长度不能超过 255 个字符")
+		return "", "", "", nil, nil, fmt.Errorf("目标地址长度不能超过 255 个字符")
 	}
 	if req.SnatIP != nil {
 		trimmedSnat := strings.TrimSpace(*req.SnatIP)
 		if trimmedSnat != "" {
 			if !iptables.IsIPv4Address(trimmedSnat) {
-				return "", "", "", nil, fmt.Errorf("回程 SNAT 本机网卡 IP 格式不合法")
+				return "", "", "", nil, nil, fmt.Errorf("回程 SNAT 本机网卡 IP 格式不合法")
 			}
 			snatIP = &trimmedSnat
 		}
 	}
-	return name, proto, targetHost, snatIP, nil
+	if req.WhitelistIPs != nil {
+		wl, wlErr := iptables.NormalizeWhitelistIPs(*req.WhitelistIPs)
+		if wlErr != nil {
+			return "", "", "", nil, nil, wlErr
+		}
+		whitelistIPs = wl
+	}
+	return name, proto, targetHost, snatIP, whitelistIPs, nil
+}
+
+func validateFirewallRuleMutation(req *model.FirewallRuleMutationRequest) (*model.FirewallRule, error) {
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return nil, fmt.Errorf("防火墙规则名称不能为空")
+	}
+	if len([]rune(name)) > 128 {
+		return nil, fmt.Errorf("规则名称长度不能超过 128 个字符")
+	}
+	action := strings.ToUpper(strings.TrimSpace(req.Action))
+	if action != "DROP" && action != "REJECT" && action != "ACCEPT" {
+		return nil, fmt.Errorf("动作仅支持 DROP（禁止）、REJECT（拒绝）或 ACCEPT（白名单放行）")
+	}
+	dir := strings.ToLower(strings.TrimSpace(req.Direction))
+	if dir == "" {
+		dir = "input"
+	}
+	if dir != "input" && dir != "forward" && dir != "both" {
+		return nil, fmt.Errorf("作用范围仅支持 input（本机入站）、forward（转发通道）或 both（全局）")
+	}
+	proto := strings.ToLower(strings.TrimSpace(req.Protocol))
+	if proto == "" {
+		proto = "tcp"
+	}
+	if proto != "tcp" && proto != "udp" && proto != "tcp+udp" && proto != "icmp" && proto != "all" {
+		return nil, fmt.Errorf("协议仅支持 tcp, udp, tcp+udp, icmp 或 all")
+	}
+	var portPtr *string
+	if req.Port != nil {
+		p, err := iptables.NormalizePortSpec(*req.Port, proto)
+		if err != nil {
+			return nil, err
+		}
+		portPtr = p
+	}
+	var srcPtr *string
+	if req.SourceCIDR != nil {
+		s, err := iptables.NormalizeIPv4OrCIDR(*req.SourceCIDR)
+		if err != nil {
+			return nil, err
+		}
+		srcPtr = s
+	}
+	var ifacePtr *string
+	if req.InInterface != nil {
+		iface, err := iptables.ValidateInterfaceName(*req.InInterface)
+		if err != nil {
+			return nil, err
+		}
+		ifacePtr = iface
+	}
+	priority := req.Priority
+	if priority == 0 {
+		if action == "ACCEPT" {
+			priority = 10
+		} else {
+			priority = 100
+		}
+	}
+	if priority < 1 || priority > 9999 {
+		return nil, fmt.Errorf("优先级必须在 1 ~ 9999 之间（数字越小越优先匹配）")
+	}
+	return &model.FirewallRule{
+		Name:        name,
+		Action:      action,
+		Direction:   dir,
+		Protocol:    proto,
+		Port:        portPtr,
+		SourceCIDR:  srcPtr,
+		InInterface: ifacePtr,
+		Priority:    priority,
+		Enabled:     req.Enabled,
+	}, nil
 }
 
 func checkPortConflict(listenPort int, protocol string, excludeID int) error {
@@ -346,15 +427,25 @@ func NewRouter() http.Handler {
 			}
 		}
 
-		iptStatus := iptables.Mgr.GetStatus(activeList)
+		fwRules, _ := database.DB.ListFirewallRules()
+		enabledFwRules := 0
+		for _, f := range fwRules {
+			if f.Enabled {
+				enabledFwRules++
+			}
+		}
+
+		iptStatus := iptables.Mgr.GetStatus(activeList, fwRules)
 		hostUpSpeed, hostDownSpeed, hostUpBytes, hostDownBytes := iptables.Mgr.GetHostTraffic()
 		dnsRunning, dnsInterval, dnsLastRun := dns.GlobalWatcher.Status()
 
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"total_rules":   totalRules,
-			"enabled_rules": enabledRules,
-			"domain_rules":  domainRules,
-			"db_connected":  database.DB.IsMySQLConnected(),
+			"total_rules":            totalRules,
+			"enabled_rules":          enabledRules,
+			"domain_rules":           domainRules,
+			"total_firewall_rules":   len(fwRules),
+			"enabled_firewall_rules": enabledFwRules,
+			"db_connected":           database.DB.IsMySQLConnected(),
 			"traffic": map[string]interface{}{
 				"total_up_bytes":   totalUpBytes,
 				"total_down_bytes": totalDownBytes,
@@ -460,7 +551,7 @@ func NewRouter() http.Handler {
 				writeError(w, http.StatusBadRequest, "参数错误")
 				return
 			}
-			name, proto, targetHost, snatIP, err := validateRuleMutation(&req)
+			name, proto, targetHost, snatIP, whitelistIPs, err := validateRuleMutation(&req)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return
@@ -496,6 +587,7 @@ func NewRouter() http.Handler {
 				IsDomain:      isDomain,
 				ResolvedIP:    resolvedIP,
 				SnatIP:        snatIP,
+				WhitelistIPs:  whitelistIPs,
 				Enabled:       req.Enabled,
 				LastCheckedAt: lastChecked,
 				LastChangedAt: lastChanged,
@@ -651,7 +743,7 @@ func NewRouter() http.Handler {
 				writeError(w, http.StatusBadRequest, "参数错误")
 				return
 			}
-			name, proto, targetHost, snatIP, err := validateRuleMutation(&req)
+			name, proto, targetHost, snatIP, whitelistIPs, err := validateRuleMutation(&req)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return
@@ -684,6 +776,7 @@ func NewRouter() http.Handler {
 			rule.IsDomain = isDomain
 			rule.ResolvedIP = resolvedIP
 			rule.SnatIP = snatIP
+			rule.WhitelistIPs = whitelistIPs
 			rule.Enabled = req.Enabled
 			if isDomain {
 				rule.LastCheckedAt = &now
@@ -734,6 +827,132 @@ func NewRouter() http.Handler {
 				}
 			}
 			writeJSON(w, http.StatusOK, map[string]string{"message": "规则已删除并从转发引擎中移除"})
+			return
+		}
+
+		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+	}))
+
+	// 10. 防火墙规则列表与新增: GET/POST /api/firewall/rules
+	mux.HandleFunc("/api/firewall/rules", requireAuth(func(w http.ResponseWriter, r *http.Request, user *model.User) {
+		if r.Method == http.MethodGet {
+			list, err := database.DB.ListFirewallRules()
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("读取防火墙规则失败: %v", err))
+				return
+			}
+			if list == nil {
+				list = []*model.FirewallRule{}
+			}
+			writeJSON(w, http.StatusOK, list)
+			return
+		}
+		if r.Method == http.MethodPost {
+			var req model.FirewallRuleMutationRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeError(w, http.StatusBadRequest, "参数错误")
+				return
+			}
+			fwRule, err := validateFirewallRuleMutation(&req)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			created, err := database.DB.CreateFirewallRule(fwRule)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("保存防火墙规则失败: %v", err))
+				return
+			}
+			if allRules, err := database.DB.ListRules(); err == nil {
+				if _, err := iptables.Mgr.SyncAllRules(allRules); err != nil {
+					writeError(w, http.StatusInternalServerError, fmt.Sprintf("防火墙规则已保存但同步 iptables 失败: %v", err))
+					return
+				}
+			}
+			writeJSON(w, http.StatusOK, created)
+			return
+		}
+		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+	}))
+
+	// 11. 单条防火墙规则操作: PUT/DELETE /api/firewall/rules/{id}, POST /api/firewall/rules/{id}/toggle
+	mux.HandleFunc("/api/firewall/rules/", requireAuth(func(w http.ResponseWriter, r *http.Request, user *model.User) {
+		trimmed := strings.TrimPrefix(r.URL.Path, "/api/firewall/rules/")
+		parts := strings.Split(strings.Trim(trimmed, "/"), "/")
+		if len(parts) == 0 || parts[0] == "" {
+			writeError(w, http.StatusNotFound, "Not found")
+			return
+		}
+		fwID, err := strconv.Atoi(parts[0])
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "防火墙规则 ID 无效")
+			return
+		}
+
+		existing, err := database.DB.GetFirewallRule(fwID)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "防火墙规则不存在")
+			return
+		}
+
+		// POST /api/firewall/rules/{id}/toggle
+		if len(parts) == 2 && parts[1] == "toggle" && r.Method == http.MethodPost {
+			existing.Enabled = !existing.Enabled
+			if err := database.DB.ToggleFirewallRule(existing.ID, existing.Enabled); err != nil {
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("切换防火墙规则状态失败: %v", err))
+				return
+			}
+			if allRules, err := database.DB.ListRules(); err == nil {
+				if _, err := iptables.Mgr.SyncAllRules(allRules); err != nil {
+					writeError(w, http.StatusInternalServerError, fmt.Sprintf("状态已更新但同步 iptables 失败: %v", err))
+					return
+				}
+			}
+			writeJSON(w, http.StatusOK, existing)
+			return
+		}
+
+		// PUT /api/firewall/rules/{id}
+		if len(parts) == 1 && r.Method == http.MethodPut {
+			var req model.FirewallRuleMutationRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeError(w, http.StatusBadRequest, "参数错误")
+				return
+			}
+			updated, err := validateFirewallRuleMutation(&req)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			updated.ID = existing.ID
+			updated.CreatedAt = existing.CreatedAt
+			if err := database.DB.UpdateFirewallRule(updated); err != nil {
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("更新防火墙规则失败: %v", err))
+				return
+			}
+			if allRules, err := database.DB.ListRules(); err == nil {
+				if _, err := iptables.Mgr.SyncAllRules(allRules); err != nil {
+					writeError(w, http.StatusInternalServerError, fmt.Sprintf("规则已更新但同步 iptables 失败: %v", err))
+					return
+				}
+			}
+			writeJSON(w, http.StatusOK, updated)
+			return
+		}
+
+		// DELETE /api/firewall/rules/{id}
+		if len(parts) == 1 && r.Method == http.MethodDelete {
+			if err := database.DB.DeleteFirewallRule(fwID); err != nil {
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("删除防火墙规则失败: %v", err))
+				return
+			}
+			if allRules, err := database.DB.ListRules(); err == nil {
+				if _, err := iptables.Mgr.SyncAllRules(allRules); err != nil {
+					writeError(w, http.StatusInternalServerError, fmt.Sprintf("规则已删除但同步 iptables 失败: %v", err))
+					return
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"message": "防火墙规则已删除并从 iptables 移除"})
 			return
 		}
 

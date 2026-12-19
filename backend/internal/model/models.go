@@ -52,6 +52,7 @@ type ForwardRule struct {
 	IsDomain      bool       `json:"is_domain"`
 	ResolvedIP    *string    `json:"resolved_ip"`
 	SnatIP        *string    `json:"snat_ip"`
+	WhitelistIPs  *string    `json:"whitelist_ips"`
 	UpBytes       int64      `json:"up_bytes"`
 	DownBytes     int64      `json:"down_bytes"`
 	TotalBytes    int64      `json:"total_bytes"`
@@ -87,13 +88,41 @@ type PasswordChangeRequest struct {
 }
 
 type RuleMutationRequest struct {
-	Name       string  `json:"name"`
-	Protocol   string  `json:"protocol"`
-	ListenPort int     `json:"listen_port"`
-	TargetHost string  `json:"target_host"`
-	TargetPort int     `json:"target_port"`
-	SnatIP     *string `json:"snat_ip"`
-	Enabled    bool    `json:"enabled"`
+	Name         string  `json:"name"`
+	Protocol     string  `json:"protocol"`
+	ListenPort   int     `json:"listen_port"`
+	TargetHost   string  `json:"target_host"`
+	TargetPort   int     `json:"target_port"`
+	SnatIP       *string `json:"snat_ip"`
+	WhitelistIPs *string `json:"whitelist_ips"`
+	Enabled      bool    `json:"enabled"`
+}
+
+type FirewallRule struct {
+	ID          int       `json:"id"`
+	Name        string    `json:"name"`
+	Action      string    `json:"action"`       // DROP, REJECT, ACCEPT
+	Direction   string    `json:"direction"`    // input, forward, both
+	Protocol    string    `json:"protocol"`     // tcp, udp, tcp+udp, icmp, all
+	Port        *string   `json:"port"`         // e.g. "3306", "8000:8080", "80,443", or nil (all)
+	SourceCIDR  *string   `json:"source_cidr"`  // e.g. "1.2.3.4", "10.0.0.0/8", or nil (0.0.0.0/0)
+	InInterface *string   `json:"in_interface"` // e.g. "eth0", or nil (all)
+	Priority    int       `json:"priority"`     // lower value = higher priority
+	Enabled     bool      `json:"enabled"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+type FirewallRuleMutationRequest struct {
+	Name        string  `json:"name"`
+	Action      string  `json:"action"`
+	Direction   string  `json:"direction"`
+	Protocol    string  `json:"protocol"`
+	Port        *string `json:"port"`
+	SourceCIDR  *string `json:"source_cidr"`
+	InInterface *string `json:"in_interface"`
+	Priority    int     `json:"priority"`
+	Enabled     bool    `json:"enabled"`
 }
 
 type DnsIntervalRequest struct {

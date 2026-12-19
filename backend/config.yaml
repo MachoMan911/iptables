@@ -30,4 +30,7 @@ iptables:
   auto_enable_ip_forward: true
   chain_prefix: "IPT_FWD"
   dry_run: false
+  # 默认自动遵守 filter/INPUT 与 filter/FORWARD 中显式配置的 DROP/REJECT 规则；
+  # 设为 true 时还将严格遵循 INPUT 默认 DROP 策略（仅 INPUT 显式放行的来源/端口才会被转发）
+  respect_input_policy: false
 

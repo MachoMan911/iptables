@@ -47,6 +47,7 @@ type IptablesConfig struct {
 	AutoEnableIPForward bool   `yaml:"auto_enable_ip_forward" json:"auto_enable_ip_forward"`
 	ChainPrefix         string `yaml:"chain_prefix" json:"chain_prefix"`
 	DryRun              bool   `yaml:"dry_run" json:"dry_run"`
+	RespectInputPolicy  bool   `yaml:"respect_input_policy" json:"respect_input_policy"`
 }
 
 type AppConfig struct {

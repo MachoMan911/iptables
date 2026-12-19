@@ -628,6 +628,7 @@ iptables:
   auto_enable_ip_forward: true
   chain_prefix: "IPT_FWD"
   dry_run: false
+  respect_input_policy: false
 EOF
     chmod 600 "${cfg_file}"
     success "已生成配置文件: ${cfg_file} (jwt_secret 已使用随机 UUID: ${jwt_uuid})"

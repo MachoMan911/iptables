@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS `forward_rules` (
     `is_domain` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '目标是否为域名: 1是, 0否',
     `resolved_ip` VARCHAR(64) DEFAULT NULL COMMENT '当前解析生效的目标IPv4地址',
     `snat_ip` VARCHAR(64) DEFAULT NULL COMMENT '本机网卡回程SNAT源IP',
+    `whitelist_ips` VARCHAR(512) DEFAULT NULL COMMENT '允许访问该转发端口的来源IP/CIDR白名单(逗号分隔,留空允许全部)',
     `up_bytes` BIGINT NOT NULL DEFAULT 0 COMMENT '累计上行流量字节数',
     `down_bytes` BIGINT NOT NULL DEFAULT 0 COMMENT '累计下行流量字节数',
     `enabled` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否启用: 1启用, 0停用',
@@ -58,5 +59,22 @@ CREATE TABLE IF NOT EXISTS `dns_change_logs` (
     INDEX `idx_rule_id` (`rule_id`),
     INDEX `idx_created_at` (`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='域名IP变更及自动更新日志表';
+
+-- 4. 防火墙访问控制规则表（接管本机入站 INPUT 与转发通道 FORWARD 的禁止/放行规则）
+CREATE TABLE IF NOT EXISTS `firewall_rules` (
+    `id` INT AUTO_INCREMENT PRIMARY KEY,
+    `name` VARCHAR(128) NOT NULL COMMENT '规则名称/备注',
+    `action` VARCHAR(16) NOT NULL DEFAULT 'DROP' COMMENT '动作: DROP(禁止), REJECT(拒绝), ACCEPT(白名单放行)',
+    `direction` VARCHAR(16) NOT NULL DEFAULT 'input' COMMENT '作用范围: input(本机入站), forward(转发通道), both(全局)',
+    `protocol` VARCHAR(16) NOT NULL DEFAULT 'tcp' COMMENT '协议: tcp, udp, tcp+udp, icmp, all',
+    `port` VARCHAR(128) DEFAULT NULL COMMENT '目标端口(支持单端口/范围8000:8080/多端口80,443,留空表示全部端口)',
+    `source_cidr` VARCHAR(64) DEFAULT NULL COMMENT '来源IP或CIDR网段(留空表示0.0.0.0/0全部来源)',
+    `in_interface` VARCHAR(32) DEFAULT NULL COMMENT '入站网卡(如eth0,留空表示全部网卡)',
+    `priority` INT NOT NULL DEFAULT 100 COMMENT '匹配优先级(数字越小越优先,如白名单10,禁止规则100)',
+    `enabled` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否启用: 1启用, 0停用',
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX `idx_priority_id` (`priority`, `id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='iptables防火墙访问控制规则表';
 
 SET FOREIGN_KEY_CHECKS = 1;
