@@ -30,10 +30,21 @@ load_user_env() {
     export NVM_DIR="${NVM_DIR:-/root/.nvm}"
     [[ -s "${NVM_DIR}/nvm.sh" ]] && source "${NVM_DIR}/nvm.sh" >/dev/null 2>&1
 
-    # 自动探测 nvm / 宝塔 / 常见高版本 Node.js 目录并置于 PATH 最前，按真实 node 版本号而非路径前缀排序
+    # 自动探测 nvm / 宝塔 / fnm / volta / n / 常见高版本 Node.js 目录并置于 PATH 最前，按真实 node 版本号而非路径前缀排序
     local best_node_bin=""
     local best_ver_key=""
-    for d in /root/.nvm/versions/node/*/bin "${real_home}"/.nvm/versions/node/*/bin /www/server/nodejs/*/bin /www/server/nvm/versions/node/*/bin /usr/local/node*/bin; do
+    for d in \
+        /root/.nvm/versions/node/*/bin \
+        "${real_home}"/.nvm/versions/node/*/bin \
+        /www/server/nodejs/*/bin \
+        /www/server/nvm/versions/node/*/bin \
+        /usr/local/node*/bin \
+        /usr/local/n/versions/node/*/bin \
+        /opt/node*/bin \
+        /root/.local/share/fnm/node-versions/*/installation/bin \
+        "${real_home}"/.local/share/fnm/node-versions/*/installation/bin \
+        /root/.volta/bin \
+        "${real_home}"/.volta/bin; do
         if [[ -x "${d}/node" ]]; then
             local ver_raw ver_key
             ver_raw="$("${d}/node" -v 2>/dev/null | sed 's/^v//' || true)"
@@ -50,8 +61,8 @@ load_user_env() {
         export PATH="${best_node_bin}:${PATH}"
     fi
 
-    # 将 Go 常见安装路径追加到 PATH 末尾（绝不把 /usr/local/bin 放到 PATH 最前面覆盖用户环境）
-    export PATH="${PATH}:/usr/local/go/bin:/www/server/go/bin:/root/go/bin:/opt/homebrew/bin"
+    # 将常见安装路径（含 sudo 重置后缺失的 /usr/local/bin）追加到 PATH 末尾（不覆盖前序高版本环境）
+    export PATH="${PATH}:/usr/local/go/bin:/www/server/go/bin:/root/go/bin:/usr/local/bin:/opt/homebrew/bin"
     set -eu
 }
 load_user_env
@@ -87,6 +98,9 @@ if [[ -f "${DEPLOY_ENV_FILE}" ]]; then
     if [[ -n "${SAVED_INSTALL_DIR:-}" ]]; then
         INSTALL_DIR="${INSTALL_DIR:-${SAVED_INSTALL_DIR}}"
     fi
+    if [[ -n "${SAVED_WEB_DIR:-}" ]]; then
+        WEB_DIR="${WEB_DIR:-${SAVED_WEB_DIR}}"
+    fi
 fi
 
 # 若已执行过 deploy_mysql84.sh，自动加载其生成的 MySQL 8.4 凭据作为默认值
@@ -111,6 +125,7 @@ ADMIN_USER="${ADMIN_USER:-admin}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-Admin@2026!}"
 DNS_INTERVAL="${DNS_INTERVAL:-60}"
 NGINX_DOMAIN="${NGINX_DOMAIN:-}"
+WEB_DIR="${WEB_DIR:-}"
 WITH_MYSQL84="${WITH_MYSQL84:-false}"
 NON_INTERACTIVE="${NON_INTERACTIVE:-false}"
 
@@ -173,6 +188,7 @@ usage() {
   --admin-user <username>     初始管理员账号 (默认: admin)
   --admin-pass <password>     初始管理员密码 (默认: Admin@2026!，需满足等保三级强口令)
   --nginx-domain <domain/ip>  自动生成 Nginx 站点配置并指向该域名或服务器 IP
+  --web-dir <path>            指定 Nginx 前端静态根目录（用于自动同步 frontend/dist，留空自动探测 Nginx vhost）
   --with-mysql84              部署前自动调用 deploy_mysql84.sh 一键部署 MySQL 8.4 LTS
   -h, --help                  显示此帮助说明
 
@@ -220,6 +236,7 @@ while [[ $# -gt 0 ]]; do
         --admin-user)       ADMIN_USER="$2"; CLI_ADMIN_USER_SET="true"; shift 2 ;;
         --admin-pass)       ADMIN_PASSWORD="$2"; CLI_ADMIN_PASS_SET="true"; shift 2 ;;
         --nginx-domain)     NGINX_DOMAIN="$2"; shift 2 ;;
+        --web-dir)          WEB_DIR="$2"; shift 2 ;;
         --with-mysql84)     WITH_MYSQL84="true"; shift ;;
         -h|--help)          usage; exit 0 ;;
         *)                  error "未知参数: $1 (使用 --help 查看帮助)" ;;
@@ -422,8 +439,148 @@ inspect_running_process_and_config() {
 save_deploy_env() {
     cat > "${DEPLOY_ENV_FILE}" <<EOF
 SAVED_INSTALL_DIR="${INSTALL_DIR}"
+SAVED_WEB_DIR="${WEB_DIR}"
 EOF
     chmod 600 "${DEPLOY_ENV_FILE}" 2>/dev/null || true
+}
+
+# 获取 dist 中入口 JS 文件名用于日志核验
+get_dist_entry_js() {
+    local dir="$1"
+    if [[ -f "${dir}/index.html" ]]; then
+        grep -oE 'assets/index-[^"]+\.js' "${dir}/index.html" | head -n 1 || true
+    fi
+}
+
+# 自动探测 Nginx 配置（含宝塔面板分目录 proxy 配置及 /etc/nginx）中反向代理到本服务的站点 root 目录
+detect_nginx_web_roots() {
+    local conf_dirs=(
+        /etc/nginx/conf.d
+        /etc/nginx/sites-enabled
+        /www/server/panel/vhost/nginx
+        /usr/local/nginx/conf/vhost
+        /usr/local/nginx/conf/conf.d
+    )
+    local found_roots=()
+    for cdir in "${conf_dirs[@]}"; do
+        [[ -d "${cdir}" ]] || continue
+        for cf in "${cdir}"/*; do
+            [[ -f "${cf}" ]] || continue
+            local matched="false"
+            if grep -qE "proxy_pass[[:space:]]+https?://(127\.0\.0\.1|localhost):${SERVER_PORT}(/|;|[[:space:]])|wallfacer" "${cf}" 2>/dev/null; then
+                matched="true"
+            else
+                # 兼容宝塔面板将 proxy_pass 拆分在 include proxy/<site>/*.conf 的场景
+                local inc_pattern
+                while IFS= read -r inc_pattern; do
+                    [[ -z "${inc_pattern}" ]] && continue
+                    # shellcheck disable=SC2086
+                    if grep -qE "proxy_pass[[:space:]]+https?://(127\.0\.0\.1|localhost):${SERVER_PORT}(/|;|[[:space:]])|wallfacer" ${inc_pattern} 2>/dev/null; then
+                        matched="true"
+                        break
+                    fi
+                done < <(awk '/^[[:space:]]*include[[:space:]]+.*proxy/{gsub(/;/, "", $2); print $2}' "${cf}" 2>/dev/null || true)
+            fi
+            if [[ "${matched}" == "true" ]]; then
+                local rdir
+                rdir="$(awk '/^[[:space:]]*root[[:space:]]+/{gsub(/;/, "", $2); print $2; exit}' "${cf}" 2>/dev/null || true)"
+                rdir="${rdir%/}"
+                # 安全防护：排除系统关键目录或一级父目录，避免误删非站点目录
+                case "${rdir}" in
+                    ""|"/"|"/var"|"/var/www"|"/etc"|"/www"|"/www/wwwroot"|"/opt"|"/home"|"/root"|"/usr")
+                        continue
+                        ;;
+                esac
+                if [[ -d "${rdir}" ]]; then
+                    found_roots+=("${rdir}")
+                fi
+            fi
+        done
+    done
+    if [[ ${#found_roots[@]} -gt 0 ]]; then
+        printf '%s\n' "${found_roots[@]}" | sort -u
+    fi
+}
+
+# 安全将 frontend/dist 同步至目标目录（清理旧 assets 并修正 Nginx 可读权限）
+sync_dist_to_dir() {
+    local dst="$1"
+    local src="${FRONTEND_DIR}/dist"
+    [[ -d "${src}" ]] || return 0
+    mkdir -p "${dst}"
+    local src_real dst_real
+    src_real="$(cd "${src}" && pwd -P)"
+    dst_real="$(cd "${dst}" && pwd -P)"
+    if [[ "${src_real}" != "${dst_real}" ]]; then
+        rm -rf "${dst}/assets" "${dst}/index.html"
+        cp -R "${src}/." "${dst}/"
+    fi
+    chmod -R a+rX "${dst}" 2>/dev/null || true
+    local entry_js
+    entry_js="$(get_dist_entry_js "${dst}")"
+    success "已同步前端静态产物到: ${dst} (入口: ${entry_js:-index.html})"
+}
+
+# 平滑重载 Nginx（兼容系统 nginx 与宝塔面板 /www/server/nginx）
+reload_nginx_if_running() {
+    local nginx_bin=""
+    if command -v nginx >/dev/null 2>&1; then
+        nginx_bin="$(command -v nginx)"
+    elif [[ -x /www/server/nginx/sbin/nginx ]]; then
+        nginx_bin="/www/server/nginx/sbin/nginx"
+    fi
+    if [[ -n "${nginx_bin}" ]] && "${nginx_bin}" -t >/dev/null 2>&1; then
+        systemctl reload nginx >/dev/null 2>&1 \
+            || /etc/init.d/nginx reload >/dev/null 2>&1 \
+            || "${nginx_bin}" -s reload >/dev/null 2>&1 \
+            || true
+    fi
+}
+
+# 部署前端产物到安装目录 + 自动探测到的 Nginx 站点目录
+deploy_frontend_dist() {
+    if [[ ! -d "${FRONTEND_DIR}/dist" ]] || [[ ! -f "${FRONTEND_DIR}/dist/index.html" ]]; then
+        warn "未检测到可用的前端编译产物: ${FRONTEND_DIR}/dist"
+        return 0
+    fi
+    local default_dist="${INSTALL_DIR}/frontend/dist"
+    sync_dist_to_dir "${default_dist}"
+
+    local synced_list=("${default_dist}")
+    local extra_roots=()
+    local detected_any="false"
+    if [[ -n "${WEB_DIR}" ]]; then
+        extra_roots+=("${WEB_DIR%/}")
+        detected_any="true"
+    fi
+    while IFS= read -r detected_root; do
+        if [[ -n "${detected_root}" ]]; then
+            extra_roots+=("${detected_root}")
+            detected_any="true"
+        fi
+    done < <(detect_nginx_web_roots)
+
+    for er in "${extra_roots[@]}"; do
+        [[ -z "${er}" ]] && continue
+        local already="false"
+        for s in "${synced_list[@]}"; do
+            if [[ "${s}" == "${er}" ]]; then
+                already="true"
+                break
+            fi
+        done
+        if [[ "${already}" == "false" ]]; then
+            sync_dist_to_dir "${er}"
+            synced_list+=("${er}")
+        fi
+    done
+
+    if [[ "${detected_any}" == "false" ]]; then
+        info "若 Nginx 站点 root 指向其他目录，可使用 --web-dir <站点目录> 指定（会自动记住供后续 update 使用）"
+    fi
+
+    # 若 Nginx 正在运行，平滑 reload 以清理可能开启的 open_file_cache 句柄缓存
+    reload_nginx_if_running
 }
 
 # 编译前端 Vue 3 工程
@@ -437,16 +594,22 @@ build_frontend() {
             fi
             npm run build
         ); then
-            success "前端静态资源编译完成: ${FRONTEND_DIR}/dist"
+            local entry_js
+            entry_js="$(get_dist_entry_js "${FRONTEND_DIR}/dist")"
+            success "前端静态资源编译完成: ${FRONTEND_DIR}/dist (入口: ${entry_js:-index.html})"
             return 0
         elif [[ -f "${FRONTEND_DIR}/dist/index.html" ]]; then
-            warn "前端重新编译未通过，自动复用已有的编译产物: ${FRONTEND_DIR}/dist"
+            local entry_js
+            entry_js="$(get_dist_entry_js "${FRONTEND_DIR}/dist")"
+            warn "前端重新编译未通过，自动复用仓库预编译产物: ${FRONTEND_DIR}/dist (入口: ${entry_js:-index.html})"
             return 0
         fi
     fi
 
     if [[ -f "${FRONTEND_DIR}/dist/index.html" ]]; then
-        info "直接复用已有的前端编译产物: ${FRONTEND_DIR}/dist"
+        local entry_js
+        entry_js="$(get_dist_entry_js "${FRONTEND_DIR}/dist")"
+        info "未检测到 Node.js/npm，直接复用仓库预编译前端产物: ${FRONTEND_DIR}/dist (入口: ${entry_js:-index.html})"
     else
         warn "未检测到可用的前端编译产物 frontend/dist"
     fi
@@ -799,10 +962,7 @@ case "${COMMAND}" in
         install_binary_atomic "${BACKEND_DIR}/wallfacer-backend" "${INSTALL_DIR}/wallfacer-backend"
         cp -f "${PROJECT_ROOT}/init.sql" "${INSTALL_DIR}/init.sql"
 
-        if [[ -d "${FRONTEND_DIR}/dist" ]]; then
-            rm -rf "${INSTALL_DIR}/frontend/dist"
-            cp -R "${FRONTEND_DIR}/dist" "${INSTALL_DIR}/frontend/dist"
-        fi
+        deploy_frontend_dist
 
         if [[ -f "${INSTALL_DIR}/config.yaml" ]] && [[ "${NON_INTERACTIVE}" != "true" ]]; then
             read -r -p "检测到已存在 ${INSTALL_DIR}/config.yaml，是否覆盖？[y/N]: " overwrite_cfg
@@ -866,10 +1026,7 @@ case "${COMMAND}" in
         build_backend "${OS_TYPE}" "${ARCH_TYPE}" "${BACKEND_DIR}/wallfacer-backend"
         mkdir -p "${INSTALL_DIR}/frontend"
         install_binary_atomic "${BACKEND_DIR}/wallfacer-backend" "${INSTALL_DIR}/wallfacer-backend"
-        if [[ -d "${FRONTEND_DIR}/dist" ]]; then
-            rm -rf "${INSTALL_DIR}/frontend/dist"
-            cp -R "${FRONTEND_DIR}/dist" "${INSTALL_DIR}/frontend/dist"
-        fi
+        deploy_frontend_dist
         if [[ -n "${cfg_backup}" ]] && [[ -f "${cfg_backup}" ]]; then
             cp -f "${cfg_backup}" "${INSTALL_DIR}/config.yaml"
             chmod 600 "${INSTALL_DIR}/config.yaml"
