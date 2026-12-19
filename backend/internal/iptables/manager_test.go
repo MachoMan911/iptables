@@ -203,3 +203,77 @@ func TestBuildFirewallAndWhitelistCommands(t *testing.T) {
 }
 
 func ptrStr(s string) *string { return &s }
+
+func TestMangleAcctCtprotoAndCompatFallback(t *testing.T) {
+	m := &Manager{
+		inputChain:       "IPT_FWD_INPUT",
+		preroutingChain:  "IPT_FWD_PREROUTING",
+		dnatChain:        "IPT_FWD_DNAT",
+		postroutingChain: "IPT_FWD_POSTROUTING",
+		forwardChain:     "IPT_FWD_FORWARD",
+		fwdAllowChain:    "IPT_FWD_FWD_ALLOW",
+		acctChain:        "IPT_FWD_ACCT",
+	}
+
+	// 1. 独立目标（如 WireGuard 走 aaitr569 网卡）：不使用 --ctorigdstport，并生成 mangle/IPT_FWD_ACCT 计数规则
+	wgRule := &model.ForwardRule{
+		ID: 1, Name: "Verizon-wireguard", Protocol: "tcp+udp", ListenPort: 19147,
+		TargetHost: "10.64.11.2", TargetPort: 19147, ResolvedIP: ptrStr("10.64.11.2"), Enabled: true,
+	}
+	shared := countSharedTargets([]*model.ForwardRule{wgRule})
+	cmds := m.buildRuleCommandsInternal(wgRule, "-A", shared, true)
+	var lines []string
+	for _, c := range cmds {
+		lines = append(lines, strings.Join(c, " "))
+	}
+	joined := strings.Join(lines, "\n")
+	if strings.Contains(joined, "--ctorigdstport") {
+		t.Fatalf("unique target should not require --ctorigdstport:\n%s", joined)
+	}
+	if !strings.Contains(joined, "-t mangle -A IPT_FWD_ACCT -p udp -d 10.64.11.2 --dport 19147 -m comment --comment ipt_fwd_up_1") ||
+		!strings.Contains(joined, "-t mangle -A IPT_FWD_ACCT -p udp -s 10.64.11.2 --sport 19147 -m comment --comment ipt_fwd_down_1") {
+		t.Fatalf("missing mangle accounting rules for TUN/WireGuard rule:\n%s", joined)
+	}
+
+	// 2. 多规则共享同一目标时，必须携带 --ctproto <proto> 与 --ctorigdstport
+	sharedRuleA := &model.ForwardRule{
+		ID: 10, Name: "SharedA", Protocol: "tcp", ListenPort: 10001,
+		TargetHost: "1.2.3.4", TargetPort: 443, ResolvedIP: ptrStr("1.2.3.4"), Enabled: true,
+	}
+	sharedRuleB := &model.ForwardRule{
+		ID: 11, Name: "SharedB", Protocol: "tcp", ListenPort: 10002,
+		TargetHost: "1.2.3.4", TargetPort: 443, ResolvedIP: ptrStr("1.2.3.4"), Enabled: true,
+	}
+	shared2 := countSharedTargets([]*model.ForwardRule{sharedRuleA, sharedRuleB})
+	cmdsShared := m.buildRuleCommandsInternal(sharedRuleA, "-A", shared2, true)
+	var sLines []string
+	for _, c := range cmdsShared {
+		sLines = append(sLines, strings.Join(c, " "))
+	}
+	sJoined := strings.Join(sLines, "\n")
+	if !strings.Contains(sJoined, "-m conntrack --ctproto tcp --ctstate DNAT --ctorigdstport 10001") {
+		t.Fatalf("shared target missing --ctproto tcp alongside --ctorigdstport:\n%s", sJoined)
+	}
+
+	// 3. 验证 iptCounterRe 同时解析 mangle（无 target 列）和 filter ACCEPT 两种输出
+	sampleOutputs := []string{
+		"   781230 319246296            udp  --  *      *       0.0.0.0/0            10.64.11.2           udp dpt:19147 /* ipt_fwd_up_1 */",
+		"   797748 325142188            udp  --  *      *       10.64.11.2           0.0.0.0/0            udp spt:19147 /* ipt_fwd_down_1 */",
+		"     1000    500000 ACCEPT     tcp  --  *      *       0.0.0.0/0            103.175.99.166       tcp dpt:8127 /* ipt_fwd_up_3 */",
+	}
+	for _, line := range sampleOutputs {
+		m := iptCounterRe.FindStringSubmatch(strings.TrimSpace(line))
+		if len(m) != 5 {
+			t.Fatalf("iptCounterRe failed to match line: %s", line)
+		}
+	}
+
+	// 4. 验证兼容降级函数能正确剥离 addrtype 与 --ctproto/--ctorigdstport
+	fb, ok := buildCompatFallbackArgs([]string{"-t", "mangle", "-A", "IPT_FWD_ACCT", "-p", "tcp", "-s", "1.2.3.4", "--sport", "443", "-m", "conntrack", "--ctproto", "tcp", "--ctorigdstport", "10001", "-m", "comment", "--comment", "ipt_fwd_down_10"})
+	if !ok {
+		t.Fatalf("expected fallback args")
+	}
+	if strings.Contains(strings.Join(fb, " "), "conntrack") || strings.Contains(strings.Join(fb, " "), "ctorigdstport") {
+		t.Fatalf("fallback did not cleanly strip orphan conntrack: %v", fb)
+	}
+}

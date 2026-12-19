@@ -284,7 +284,7 @@ func TestRuleValidationTrafficPreservationAndIptablesCommands(t *testing.T) {
 		t.Fatalf("traffic clobbered by UpdateRuleDNS: got up=%d down=%d err=%v", afterDNS.UpBytes, afterDNS.DownBytes, err)
 	}
 
-	// 5. 校验自定义 chain_prefix、--dst-type LOCAL 与 conntrack --ctorigdstport 已生效
+	// 5. 校验自定义 chain_prefix、--dst-type LOCAL 与 --ctstate DNAT 已生效
 	cmds := iptables.Mgr.BuildRuleCommands(afterDNS, "-A")
 	joined := ""
 	for _, c := range cmds {
@@ -296,8 +296,8 @@ func TestRuleValidationTrafficPreservationAndIptablesCommands(t *testing.T) {
 	if !strings.Contains(joined, "--dst-type LOCAL") {
 		t.Fatalf("PREROUTING DNAT missing --dst-type LOCAL: %s", joined)
 	}
-	if !strings.Contains(joined, "--ctorigdstport 10001") || !strings.Contains(joined, "--ctstate DNAT") {
-		t.Fatalf("conntrack --ctorigdstport / --ctstate DNAT missing: %s", joined)
+	if !strings.Contains(joined, "--ctstate DNAT") {
+		t.Fatalf("POSTROUTING SNAT missing --ctstate DNAT: %s", joined)
 	}
 }
 
