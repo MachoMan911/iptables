@@ -314,7 +314,7 @@
               <span class="badge badge-green">转发规则自动过白</span>
             </div>
             <div style="font-size:12px; color:var(--text-muted); margin-top:4px;">
-              本机入站 (INPUT) 与转发通道 (FORWARD) 默认全部禁止 (DROP)，已启用的转发规则自动放行过白，本机回环 (lo) 与已建立连接 (RELATED,ESTABLISHED) 永久放行。其他需要放行的端口/来源 IP 请在此添加白名单规则（优先级数字越小越先匹配）。
+              本机入站 (INPUT) 与转发通道 (FORWARD) 默认全部禁止 (DROP)，已启用的转发规则自动放行过白，本机回环 (lo)、已建立连接 (RELATED,ESTABLISHED) 与 SSH 22 端口默认放行防锁死。其他需要放行的端口/来源 IP 请在此添加白名单规则（优先级数字越小越先匹配）。
             </div>
           </div>
           <button class="btn btn-sm" @click="openFirewallModal()">+ 新增白名单规则</button>

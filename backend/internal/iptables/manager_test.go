@@ -194,10 +194,12 @@ func TestBuildFirewallAndWhitelistCommands(t *testing.T) {
 		t.Fatalf("unexpected FORWARD guard chain:\n%s", fwdJoined)
 	}
 
-	// 验证即使防火墙规则为空，IPT_FWD_INPUT 和 IPT_FWD_FORWARD 依然执行默认全部禁止 + 转发规则自动过白
+	// 验证即使防火墙规则为空，IPT_FWD_INPUT 依然内置放行 lo、ESTABLISHED、SSH 22 端口并末尾默认全部禁止 (DROP)
 	emptyIn, emptyPre, emptyFwd := m.BuildFirewallCommands(nil, nil)
-	if len(emptyIn) != 3 || !strings.Contains(strings.Join(emptyIn[2], " "), "ipt_fw_default_deny -j DROP") {
-		t.Fatalf("empty firewall rules should still enforce INPUT default-deny: %v", emptyIn)
+	if len(emptyIn) != 4 ||
+		!strings.Contains(strings.Join(emptyIn[2], " "), "--dport 22 -m comment --comment ipt_fw_safe_ssh -j ACCEPT") ||
+		!strings.Contains(strings.Join(emptyIn[3], " "), "ipt_fw_default_deny -j DROP") {
+		t.Fatalf("empty firewall rules should allow TCP 22 and enforce INPUT default-deny: %v", emptyIn)
 	}
 	if len(emptyPre) != 1 || strings.Join(emptyPre[0], " ") != "-t nat -A IPT_FWD_PREROUTING -j IPT_FWD_DNAT" {
 		t.Fatalf("empty firewall rules should jump PREROUTING to DNAT: %v", emptyPre)

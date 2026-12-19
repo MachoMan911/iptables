@@ -848,12 +848,21 @@ func (m *Manager) BuildFirewallCommands(fwRules []*model.FirewallRule, forwardRu
 			})
 		}
 	}
-	// 本机入站默认全部禁止（未命中白名单的流量统一 DROP）
-	inputCmds = append(inputCmds, []string{
-		"-t", "filter", "-A", m.inputChain,
-		"-m", "comment", "--comment", "ipt_fw_default_deny",
-		"-j", "DROP",
-	})
+	// 默认放行本机 SSH 22 端口（位于用户自定义规则之后、默认全禁之前，既防止误锁 SSH 又允许用户显式添加特例拦截规则）
+	inputCmds = append(inputCmds,
+		[]string{
+			"-t", "filter", "-A", m.inputChain,
+			"-p", "tcp", "--dport", "22",
+			"-m", "comment", "--comment", "ipt_fw_safe_ssh",
+			"-j", "ACCEPT",
+		},
+		// 本机入站默认全部禁止（未命中白名单的流量统一 DROP）
+		[]string{
+			"-t", "filter", "-A", m.inputChain,
+			"-m", "comment", "--comment", "ipt_fw_default_deny",
+			"-j", "DROP",
+		},
+	)
 
 	// 2. 生成 nat/IPT_FWD_PREROUTING & filter/IPT_FWD_FORWARD 中的转发通道控制规则
 	for _, r := range fwdRules {
