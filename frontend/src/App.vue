@@ -155,14 +155,14 @@
               <span class="badge badge-purple">实时采样</span>
             </div>
             <div class="stat-main mono" style="font-size: 17px; font-weight: 700; gap: 10px;">
-              <span style="color:#34d399;">↑ {{ formatSpeed(status.traffic.total_up_speed) }}</span>
+              <span style="color:#34d399;">↑ {{ formatSpeed(trafficSummary.total_up_speed) }}</span>
               <span style="color:#334155;">|</span>
-              <span style="color:#60a5fa;">↓ {{ formatSpeed(status.traffic.total_down_speed) }}</span>
+              <span style="color:#60a5fa;">↓ {{ formatSpeed(trafficSummary.total_down_speed) }}</span>
             </div>
           </div>
           <div class="stat-footer">
             <span class="stat-footer-text mono">
-              总计: {{ formatBytes(status.traffic.total_bytes) }} (↑ {{ formatBytes(status.traffic.total_up_bytes) }} / ↓ {{ formatBytes(status.traffic.total_down_bytes) }})
+              总计: {{ formatBytes(trafficSummary.total_bytes) }} (↑ {{ formatBytes(trafficSummary.total_up_bytes) }} / ↓ {{ formatBytes(trafficSummary.total_down_bytes) }})
             </span>
           </div>
         </div>
@@ -673,7 +673,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted, onUnmounted } from "vue";
+import { ref, reactive, computed, onMounted, onUnmounted } from "vue";
 import {
   apiRequest,
   getToken,
@@ -726,8 +726,35 @@ const status = reactive({
 });
 
 const rules = ref([]);
+const rulesLoaded = ref(false);
 const firewallRules = ref([]);
 const dnsLogs = ref([]);
+
+// 顶部总览卡片直接基于当前规则列表同一帧实时聚合，确保与下方规则明细 100% 严格一致
+const trafficSummary = computed(() => {
+  if (!rulesLoaded.value) {
+    return status.traffic;
+  }
+  let totalUpBytes = 0;
+  let totalDownBytes = 0;
+  let totalUpSpeed = 0;
+  let totalDownSpeed = 0;
+  for (const r of rules.value) {
+    totalUpBytes += Number(r.up_bytes || 0);
+    totalDownBytes += Number(r.down_bytes || 0);
+    if (r.enabled) {
+      totalUpSpeed += Number(r.up_speed || 0);
+      totalDownSpeed += Number(r.down_speed || 0);
+    }
+  }
+  return {
+    total_up_bytes: totalUpBytes,
+    total_down_bytes: totalDownBytes,
+    total_bytes: totalUpBytes + totalDownBytes,
+    total_up_speed: totalUpSpeed,
+    total_down_speed: totalDownSpeed,
+  };
+});
 
 const showRuleModal = ref(false);
 const showFirewallModal = ref(false);
@@ -882,6 +909,7 @@ async function handleLogin() {
 function handleLogout(notify = true) {
   clearAuthStorage();
   isLoggedIn.value = false;
+  rulesLoaded.value = false;
   showRuleModal.value = false;
   showFirewallModal.value = false;
   showIntervalModal.value = false;
@@ -905,6 +933,7 @@ async function loadRules() {
   if (!isLoggedIn.value) return;
   try {
     rules.value = await apiRequest("/api/rules");
+    rulesLoaded.value = true;
   } catch (err) {
     console.error(err);
   }

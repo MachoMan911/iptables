@@ -1740,6 +1740,17 @@ func (m *Manager) GetRuleSpeed(ruleID int) (float64, float64) {
 	return sp[0], sp[1]
 }
 
+// GetAllRuleSpeeds 原子获取同一采样周期内全部规则的上下行速率快照，避免多条规则或总览与明细出现跨周期不一致
+func (m *Manager) GetAllRuleSpeeds() map[int][2]float64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	snap := make(map[int][2]float64, len(m.ruleSpeeds))
+	for k, v := range m.ruleSpeeds {
+		snap[k] = v
+	}
+	return snap
+}
+
 func (m *Manager) GetHostTraffic() (upSpeed, downSpeed float64, upBytes, downBytes int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

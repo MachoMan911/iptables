@@ -68,7 +68,7 @@ func requireAuth(next func(w http.ResponseWriter, r *http.Request, user *model.U
 	})
 }
 
-func enrichRule(r *model.ForwardRule) *model.ForwardRule {
+func enrichRuleWithSpeeds(r *model.ForwardRule, speeds map[int][2]float64) *model.ForwardRule {
 	r.TotalBytes = r.UpBytes + r.DownBytes
 	if r.SnatIP != nil && strings.TrimSpace(*r.SnatIP) != "" {
 		r.EffectiveSnatIP = strings.TrimSpace(*r.SnatIP)
@@ -78,14 +78,24 @@ func enrichRule(r *model.ForwardRule) *model.ForwardRule {
 		r.EffectiveSnatIP = iptables.GetLocalSnatIP("")
 	}
 	if r.Enabled {
-		uSp, dSp := iptables.Mgr.GetRuleSpeed(r.ID)
-		r.UpSpeed = uSp
-		r.DownSpeed = dSp
+		if speeds != nil {
+			sp := speeds[r.ID]
+			r.UpSpeed = sp[0]
+			r.DownSpeed = sp[1]
+		} else {
+			uSp, dSp := iptables.Mgr.GetRuleSpeed(r.ID)
+			r.UpSpeed = uSp
+			r.DownSpeed = dSp
+		}
 	} else {
 		r.UpSpeed = 0
 		r.DownSpeed = 0
 	}
 	return r
+}
+
+func enrichRule(r *model.ForwardRule) *model.ForwardRule {
+	return enrichRuleWithSpeeds(r, nil)
 }
 
 func validateRuleMutation(req *model.RuleMutationRequest) (name, proto, targetHost string, snatIP, whitelistIPs *string, err error) {
@@ -422,6 +432,7 @@ func NewRouter() http.Handler {
 		var totalUpBytes, totalDownBytes int64
 		var totalUpSpeed, totalDownSpeed float64
 
+		speedSnap := iptables.Mgr.GetAllRuleSpeeds()
 		for _, rule := range rules {
 			totalUpBytes += rule.UpBytes
 			totalDownBytes += rule.DownBytes
@@ -431,9 +442,9 @@ func NewRouter() http.Handler {
 			if rule.Enabled {
 				enabledRules++
 				activeList = append(activeList, rule)
-				uSp, dSp := iptables.Mgr.GetRuleSpeed(rule.ID)
-				totalUpSpeed += uSp
-				totalDownSpeed += dSp
+				sp := speedSnap[rule.ID]
+				totalUpSpeed += sp[0]
+				totalDownSpeed += sp[1]
 			}
 		}
 
@@ -548,9 +559,10 @@ func NewRouter() http.Handler {
 				writeError(w, http.StatusInternalServerError, fmt.Sprintf("读取规则失败: %v", err))
 				return
 			}
+			speedSnap := iptables.Mgr.GetAllRuleSpeeds()
 			out := make([]*model.ForwardRule, 0, len(rules))
 			for _, rule := range rules {
-				out = append(out, enrichRule(rule))
+				out = append(out, enrichRuleWithSpeeds(rule, speedSnap))
 			}
 			writeJSON(w, http.StatusOK, out)
 			return
